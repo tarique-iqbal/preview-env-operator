@@ -18,4 +18,12 @@ resources:
   kind: PreviewEnv
   path: github.com/tarique-iqbal/preview-env-operator/api/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: portfolio.dev
+  group: apps
+  kind: PreviewEnv
+  path: github.com/tarique-iqbal/preview-env-operator/api/v1beta1
+  version: v1beta1
 version: "3"
