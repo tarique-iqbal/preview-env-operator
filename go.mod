@@ -2,6 +2,8 @@ module github.com/tarique-iqbal/preview-env-operator
 
 go 1.26.0
 
+toolchain go1.26.11
+
 require (
 	github.com/onsi/ginkgo/v2 v2.27.4
 	github.com/onsi/gomega v1.39.0
