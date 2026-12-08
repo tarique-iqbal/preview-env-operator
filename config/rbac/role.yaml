@@ -1,11 +1,32 @@
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  labels:
-    app.kubernetes.io/name: preview-env-operator
-    app.kubernetes.io/managed-by: kustomize
   name: manager-role
 rules:
-- apiGroups: [""]
-  resources: ["pods"]
-  verbs: ["get", "list", "watch"]
+- apiGroups:
+  - apps.portfolio.dev
+  resources:
+  - previewenvs
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - apps.portfolio.dev
+  resources:
+  - previewenvs/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - apps.portfolio.dev
+  resources:
+  - previewenvs/status
+  verbs:
+  - get
+  - patch
+  - update
