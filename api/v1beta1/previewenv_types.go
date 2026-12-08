@@ -60,6 +60,7 @@ type PreviewEnvStatus struct {
 }
 
 // +kubebuilder:object:root=true
+// +kubebuilder:storageversion
 // +kubebuilder:subresource:status
 
 // PreviewEnv is the Schema for the previewenvs API

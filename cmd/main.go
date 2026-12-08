@@ -38,6 +38,7 @@ import (
 	appsv1alpha1 "github.com/tarique-iqbal/preview-env-operator/api/v1alpha1"
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
 	"github.com/tarique-iqbal/preview-env-operator/internal/controller"
+	webhookv1beta1 "github.com/tarique-iqbal/preview-env-operator/internal/webhook/v1beta1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -190,6 +191,13 @@ func main() {
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "previewenv")
 		os.Exit(1)
+	}
+	// nolint:goconst
+	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
+		if err := webhookv1beta1.SetupPreviewEnvWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "PreviewEnv")
+			os.Exit(1)
+		}
 	}
 	// +kubebuilder:scaffold:builder
 
