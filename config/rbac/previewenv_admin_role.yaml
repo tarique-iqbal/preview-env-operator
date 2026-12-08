@@ -1,0 +1,27 @@
+# This rule is not used by the project preview-env-operator itself.
+# It is provided to allow the cluster admin to help manage permissions for users.
+#
+# Grants full permissions ('*') over apps.portfolio.dev.
+# This role is intended for users authorized to modify roles and bindings within the cluster,
+# enabling them to delegate specific permissions to other users or groups as needed.
+
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/name: preview-env-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: previewenv-admin-role
+rules:
+- apiGroups:
+  - apps.portfolio.dev
+  resources:
+  - previewenvs
+  verbs:
+  - '*'
+- apiGroups:
+  - apps.portfolio.dev
+  resources:
+  - previewenvs/status
+  verbs:
+  - get

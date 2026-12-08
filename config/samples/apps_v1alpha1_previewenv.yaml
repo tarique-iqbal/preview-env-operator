@@ -1,0 +1,9 @@
+apiVersion: apps.portfolio.dev/v1alpha1
+kind: PreviewEnv
+metadata:
+  labels:
+    app.kubernetes.io/name: preview-env-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: previewenv-sample
+spec:
+  # TODO(user): Add fields here
