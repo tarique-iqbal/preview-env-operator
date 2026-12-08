@@ -1,0 +1,46 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+@AGENTS.md
+
+`AGENTS.md` above is Kubebuilder's generic guide: which files are generated and must not be edited, scaffold markers, CLI usage, and logging style. This file adds what is specific to this project.
+
+## What this is
+
+This is a Kubernetes operator built with Kubebuilder v4.16.0 and controller-runtime. It manages a namespaced `PreviewEnv` custom resource (`apps.portfolio.dev`). Each `PreviewEnv` provisions an isolated preview environment for a PR or branch: a Namespace, Deployment, Service, Gateway API HTTPRoute, ResourceQuota and NetworkPolicy. It tears the environment down on delete or when the TTL expires. Module: `github.com/tarique-iqbal/preview-env-operator`.
+
+## Toolchain
+
+- `go.mod` declares `go 1.26.0` and pins `toolchain go1.26.11`. If the local Go is older, `GOTOOLCHAIN=auto` downloads the pinned version. Don't drop back to go1.26.0: it breaks `make test`, because `-coverprofile` fails with `no such tool "covdata"` on packages that have no tests.
+- The Makefile installs tools such as controller-gen, kustomize, setup-envtest and golangci-lint into `bin/`, which is gitignored. The kubebuilder CLI is also kept at `bin/kubebuilder`. Use it to scaffold new APIs and webhooks.
+
+## Commands
+
+- `make manifests generate`: regenerate the CRD, RBAC and webhook YAML and the deepcopy code. Run it after any change in `api/` or to a `+kubebuilder` marker.
+- `make test`: unit tests plus envtest tests (a real kube-apiserver and etcd, Kubernetes 1.37 binaries in `bin/k8s/`). It also runs manifests, generate, fmt and vet first. The e2e tests are excluded.
+- `make lint` / `make lint-fix`: golangci-lint, built with the plugins listed in `.custom-gcl.yml`.
+- `make run`: run the manager against the current kubeconfig. `make install` / `make deploy IMG=...`: apply the CRDs, or deploy the full operator.
+- `make test-e2e`: creates the kind cluster `preview-env-operator-test-e2e`, installs cert-manager, runs `test/e2e` (build tag `e2e`), then deletes the cluster.
+
+Tests are Ginkgo/Gomega suites, and each package has one `suite_test.go` that starts envtest. To run one package or one spec:
+```
+export KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.37 --bin-dir bin -p path)"
+go test ./internal/controller/ -v -ginkgo.focus "PreviewEnv Controller"
+```
+
+## API versions and conversion
+
+- **v1beta1 is the hub and the storage version** (`+kubebuilder:storageversion`, `Hub()` in `api/v1beta1/previewenv_conversion.go`). **v1alpha1 is a spoke**: `ConvertTo`/`ConvertFrom` live in `api/v1alpha1/previewenv_conversion.go`. Any field added to either version needs conversion code, and the conversion must round-trip v1alpha1 objects without loss.
+- Webhooks for defaulting, validation and conversion are all in `internal/webhook/v1beta1/`. Admission-time schema rules, such as DNS-label and TTL checks, belong in CEL `+kubebuilder:validation:XValidation` markers on the types. Use webhook validation only for checks that CEL can't express.
+- The scaffolded controller (`internal/controller/previewenv_controller.go`) still watches **v1alpha1** (`For(&appsv1alpha1.PreviewEnv{})`). The plan is to reconcile the hub type, v1beta1, so switch it when the types are fleshed out.
+
+## Controller invariants (design spec summary)
+
+- **Idempotency**: reconcile children with server-side apply or deterministic create/update checks. Reconciling the same state again must make no writes.
+- **Finalizer** `previewenv.portfolio.dev/cleanup`: add it *before* creating any external or cross-namespace resource, such as a Gateway route binding, DNS or cert entries. In-namespace children get OwnerReferences. When `DeletionTimestamp` is set, run the ordered cleanup and only then remove the finalizer. Cleanup must not leave a stuck finalizer when an external dependency is down.
+- **Status** is written only through `Status().Update()`. Use `phase` (Pending/Provisioning/Ready/Expired/Failed), `url`, `observedGeneration` (set it on every write) and the `metav1.Condition` types `Ready`, `RouteConfigured` and `QuotaApplied`.
+- **Watches** on owned Deployment and HTTPRoute objects use `builder.WithPredicates`, so that only meaningful status or generation changes trigger a reconcile and metadata-only edits do not cause loops.
+- **TTL**: compute the remaining TTL on every reconcile and return `ctrl.Result{RequeueAfter: remaining}`. On expiry, either delete the CR or scale it to zero and set `phase: Expired`, according to the spec.
+- **Routing**: guard against HTTPRoute hostname collisions between previews.
+- New child resource types need `+kubebuilder:rbac` markers on the reconciler, followed by `make manifests`. The Gateway API types also have to be added to the scheme in `cmd/main.go` and in the test suites.
