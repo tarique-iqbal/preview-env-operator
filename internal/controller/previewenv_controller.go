@@ -2,46 +2,259 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
-	appsv1alpha1 "github.com/tarique-iqbal/preview-env-operator/api/v1alpha1"
+	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
+)
+
+const (
+	// DefaultCleanupTimeout is how long cleanup waits for the preview namespace to
+	// disappear before it removes the finalizer anyway.
+	DefaultCleanupTimeout = 10 * time.Minute
+
+	cleanupPollInterval = 5 * time.Second
+	// conflictRetryInterval is how often a PreviewEnv with a namespace conflict looks
+	// again. A foreign namespace is not in the cache, so its removal triggers no event.
+	conflictRetryInterval = time.Minute
 )
 
 // PreviewEnvReconciler reconciles a PreviewEnv object
 type PreviewEnvReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme   *runtime.Scheme
+	Recorder events.EventRecorder
+	// Clock is the source of the current time. Nil means the real clock; tests pass a fake one.
+	Clock clock.PassiveClock
+	// CleanupTimeout bounds how long deletion waits for the preview namespace.
+	CleanupTimeout time.Duration
 }
 
 // +kubebuilder:rbac:groups=apps.portfolio.dev,resources=previewenvs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps.portfolio.dev,resources=previewenvs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=apps.portfolio.dev,resources=previewenvs/finalizers,verbs=update
+// +kubebuilder:rbac:groups=core,resources=namespaces;services;resourcequotas,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the PreviewEnv object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/reconcile
+// Reconcile moves the cluster towards the state a PreviewEnv asks for: a preview
+// namespace holding a quota, a network policy, the app's Deployment and its Service.
+// It also expires the preview when its TTL runs out and cleans up on deletion.
 func (r *PreviewEnvReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	_ = logf.FromContext(ctx)
+	log := logf.FromContext(ctx)
 
-	// TODO(user): your logic here
+	pe := &appsv1beta1.PreviewEnv{}
+	if err := r.Get(ctx, req.NamespacedName, pe); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
 
-	return ctrl.Result{}, nil
+	if !pe.DeletionTimestamp.IsZero() {
+		return r.cleanup(ctx, pe)
+	}
+
+	// The finalizer goes on before anything is created, so nothing can be left behind.
+	if controllerutil.AddFinalizer(pe, appsv1beta1.FinalizerName) {
+		if err := r.Update(ctx, pe); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	ttl := time.Duration(pe.Spec.Expiration.TTLSeconds) * time.Second
+	expiresAt := metav1.NewTime(pe.CreationTimestamp.Add(ttl))
+	remaining := expiresAt.Sub(r.clock().Now())
+	expired := remaining <= 0
+	if expired && pe.Spec.Expiration.Action != appsv1beta1.ExpiryActionScaleToZero {
+		log.Info("Deleting expired PreviewEnv", "expiresAt", expiresAt.Time)
+		r.Recorder.Eventf(pe, nil, corev1.EventTypeNormal, "Expired", "Delete",
+			"TTL ran out at %s; deleting the preview", expiresAt.UTC().Format(time.RFC3339))
+		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, pe))
+	}
+
+	obs := observation{expired: expired}
+	conflict, terminating, err := r.ensureNamespace(ctx, pe)
+	switch {
+	case err != nil:
+		return ctrl.Result{}, err
+	case terminating:
+		// The namespace was deleted from outside. Recreate it once it is gone.
+		return ctrl.Result{RequeueAfter: cleanupPollInterval}, nil
+	case conflict != "":
+		obs.namespaceConflict = conflict
+		if err := r.updateStatus(ctx, pe, obs, expiresAt); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: min(conflictRetryInterval, remaining)}, nil
+	}
+
+	if err := r.applyChildren(ctx, pe, &obs); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.updateStatus(ctx, pe, obs, expiresAt); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if expired {
+		// Expired with ScaleToZero: nothing happens until the spec changes.
+		return ctrl.Result{}, nil
+	}
+	return ctrl.Result{RequeueAfter: remaining}, nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
+// ensureNamespace creates the preview namespace, or re-applies it when it is ours.
+// It returns a conflict message when the namespace exists but belongs to someone else.
+func (r *PreviewEnvReconciler) ensureNamespace(ctx context.Context, pe *appsv1beta1.PreviewEnv) (
+	conflict string, terminating bool, err error) {
+	name := NamespaceName(pe)
+	conflictMsg := fmt.Sprintf("namespace %s already exists and is not managed by this PreviewEnv", name)
+
+	ns := &corev1.Namespace{}
+	err = r.Get(ctx, types.NamespacedName{Name: name}, ns)
+	switch {
+	case apierrors.IsNotFound(err):
+		// The cache only holds managed namespaces, so "not found" may still be a foreign
+		// one. Create, unlike apply, fails instead of adopting it.
+		ns = &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Labels:      desiredNamespace(pe).Labels,
+			Annotations: ownerAnnotations(pe),
+		}}
+		if err := r.Create(ctx, ns, client.FieldOwner(FieldOwner)); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				return conflictMsg, false, nil
+			}
+			return "", false, err
+		}
+		logf.FromContext(ctx).Info("Created Namespace", "namespace", name)
+		r.Recorder.Eventf(pe, nil, corev1.EventTypeNormal, "Provisioned", "Create",
+			"Created namespace %s", name)
+		return "", false, nil
+	case err != nil:
+		return "", false, err
+	case !isOwnedBy(ns, pe):
+		return conflictMsg, false, nil
+	case !ns.DeletionTimestamp.IsZero():
+		return "", true, nil
+	}
+	return "", false, r.apply(ctx, desiredNamespace(pe))
+}
+
+// applyChildren server-side applies every child and records what the Deployment reports.
+func (r *PreviewEnvReconciler) applyChildren(ctx context.Context, pe *appsv1beta1.PreviewEnv, obs *observation) error {
+	replicas := ptr.Deref(pe.Spec.Replicas, 1)
+	if obs.expired {
+		replicas = 0
+	}
+	dep := desiredDeployment(pe, replicas)
+	for _, obj := range []runtime.ApplyConfiguration{
+		desiredResourceQuota(pe),
+		desiredNetworkPolicy(pe),
+		dep,
+		desiredService(pe),
+	} {
+		if err := r.apply(ctx, obj); err != nil {
+			return err
+		}
+	}
+
+	// Apply writes the server's answer back into dep, so its status is fresh.
+	obs.desiredReplicas = replicas
+	obs.availableReplicas = ptr.Deref(dep.Status.AvailableReplicas, 0)
+	obs.deploymentCurrent = dep.Status.ObservedGeneration != nil &&
+		*dep.Status.ObservedGeneration >= ptr.Deref(dep.Generation, 0)
+	return nil
+}
+
+func (r *PreviewEnvReconciler) apply(ctx context.Context, obj runtime.ApplyConfiguration) error {
+	return r.Apply(ctx, obj, client.FieldOwner(FieldOwner), client.ForceOwnership)
+}
+
+// updateStatus writes the status only when it changed, and emits an Event when the phase changes.
+func (r *PreviewEnvReconciler) updateStatus(ctx context.Context, pe *appsv1beta1.PreviewEnv, obs observation,
+	expiresAt metav1.Time) error {
+	status := computeStatus(pe, obs, expiresAt)
+	if equality.Semantic.DeepEqual(pe.Status, status) {
+		return nil
+	}
+	oldPhase := pe.Status.Phase
+	pe.Status = status
+	if err := r.Status().Update(ctx, pe); err != nil {
+		return err
+	}
+	if status.Phase == oldPhase {
+		return nil
+	}
+
+	logf.FromContext(ctx).Info("Changed PreviewEnv phase", "from", oldPhase, "to", status.Phase)
+	switch status.Phase {
+	case appsv1beta1.PhaseReady:
+		r.Recorder.Eventf(pe, nil, corev1.EventTypeNormal, "Ready", "Reconcile", "Preview is ready")
+	case appsv1beta1.PhaseExpired:
+		r.Recorder.Eventf(pe, nil, corev1.EventTypeNormal, "ScaledToZero", "Expire",
+			"TTL ran out; scaled the preview to zero")
+	case appsv1beta1.PhaseFailed:
+		r.Recorder.Eventf(pe, nil, corev1.EventTypeWarning, ReasonNamespaceConflict, "Reconcile",
+			"%s", obs.namespaceConflict)
+	}
+	return nil
+}
+
+func (r *PreviewEnvReconciler) clock() clock.PassiveClock {
+	if r.Clock == nil {
+		return clock.RealClock{}
+	}
+	return r.Clock
+}
+
+// SetupWithManager sets up the controller with the Manager. Children live in another
+// namespace than their PreviewEnv, so owner references cannot link them. They are
+// watched instead, and mapped back to the PreviewEnv through their owner annotation.
 func (r *PreviewEnvReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.CleanupTimeout == 0 {
+		r.CleanupTimeout = DefaultCleanupTimeout
+	}
+	toOwner := handler.EnqueueRequestsFromMapFunc(ownerRequest)
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&appsv1alpha1.PreviewEnv{}).
+		For(&appsv1beta1.PreviewEnv{}, builder.WithPredicates(previewEnvChanged)).
+		Watches(&corev1.Namespace{}, toOwner, builder.WithPredicates(namespaceChanged)).
+		Watches(&appsv1.Deployment{}, toOwner, builder.WithPredicates(deploymentChanged)).
+		Watches(&corev1.Service{}, toOwner, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&corev1.ResourceQuota{}, toOwner, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&networkingv1.NetworkPolicy{}, toOwner, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Named("previewenv").
 		Complete(r)
+}
+
+// CacheByObject limits the manager's cache to objects the operator manages, so it does
+// not hold every Namespace, Deployment and Service in the cluster.
+func CacheByObject() map[client.Object]cache.ByObject {
+	managed := cache.ByObject{Label: labels.SelectorFromSet(labels.Set{LabelManagedBy: ManagedByValue})}
+	return map[client.Object]cache.ByObject{
+		&corev1.Namespace{}:           managed,
+		&appsv1.Deployment{}:          managed,
+		&corev1.Service{}:             managed,
+		&corev1.ResourceQuota{}:       managed,
+		&networkingv1.NetworkPolicy{}: managed,
+	}
 }
