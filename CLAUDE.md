@@ -25,7 +25,7 @@ This is a Kubernetes operator built with Kubebuilder v4.16.0 and controller-runt
 
 Tests are Ginkgo/Gomega suites, and each package has one `suite_test.go` that starts envtest. To run one package or one spec:
 ```
-export KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.37 --bin-dir bin -p path)"
+export KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.37 --bin-dir "$(pwd)/bin" -p path)"
 go test ./internal/controller/ -v -ginkgo.focus "PreviewEnv Controller"
 ```
 
@@ -33,14 +33,16 @@ go test ./internal/controller/ -v -ginkgo.focus "PreviewEnv Controller"
 
 - **v1beta1 is the hub and the storage version** (`+kubebuilder:storageversion`, `Hub()` in `api/v1beta1/previewenv_conversion.go`). **v1alpha1 is a spoke**: `ConvertTo`/`ConvertFrom` live in `api/v1alpha1/previewenv_conversion.go`. Any field added to either version needs conversion code, and the conversion must round-trip v1alpha1 objects without loss.
 - Webhooks for defaulting, validation and conversion are all in `internal/webhook/v1beta1/`. Admission-time schema rules, such as DNS-label and TTL checks, belong in CEL `+kubebuilder:validation:XValidation` markers on the types. Use webhook validation only for checks that CEL can't express.
-- The scaffolded controller (`internal/controller/previewenv_controller.go`) still watches **v1alpha1** (`For(&appsv1alpha1.PreviewEnv{})`). The plan is to reconcile the hub type, v1beta1, so switch it when the types are fleshed out.
+- The controller reconciles the hub type, v1beta1. Its envtest suite registers only v1beta1 in the scheme it gives envtest: with both versions there, envtest would wire up a conversion webhook that the suite doesn't run.
 
 ## Controller invariants (design spec summary)
 
 - **Idempotency**: reconcile children with server-side apply or deterministic create/update checks. Reconciling the same state again must make no writes.
-- **Finalizer** `previewenv.portfolio.dev/cleanup`: add it *before* creating any external or cross-namespace resource, such as a Gateway route binding, DNS or cert entries. In-namespace children get OwnerReferences. When `DeletionTimestamp` is set, run the ordered cleanup and only then remove the finalizer. Cleanup must not leave a stuck finalizer when an external dependency is down.
+- **No owner references.** Children live in the preview namespace `preview-<ns>-<name>` (`NamespaceName`), not next to their PreviewEnv, and owner references can't cross namespaces. Every child carries the label `app.kubernetes.io/managed-by: preview-env-operator`, the label `previewenv.portfolio.dev/owner-uid` and the annotation `previewenv.portfolio.dev/owner: <ns>/<name>`. Watches map children back through that annotation (`handler.EnqueueRequestsFromMapFunc`), and the manager's cache holds only labeled children (`CacheByObject`).
+- **Namespace safety**: a namespace whose owner-uid label doesn't match is never adopted, changed or deleted. It is created with `Create`, not apply, so an existing one fails instead of being taken over.
+- **Finalizer** `previewenv.portfolio.dev/cleanup`: add it *before* creating anything. On deletion, cleanup deletes the preview namespace, which removes every child, and removes the finalizer once it's gone, or after `--cleanup-timeout` (default 10m) so a stuck namespace can't block the PreviewEnv forever.
 - **Status** is written only through `Status().Update()`. Use `phase` (Pending/Provisioning/Ready/Expired/Failed), `url`, `observedGeneration` (set it on every write) and the `metav1.Condition` types `Ready`, `RouteConfigured` and `QuotaApplied`.
 - **Watches** on owned Deployment and HTTPRoute objects use `builder.WithPredicates`, so that only meaningful status or generation changes trigger a reconcile and metadata-only edits do not cause loops.
-- **TTL**: compute the remaining TTL on every reconcile and return `ctrl.Result{RequeueAfter: remaining}`. On expiry, either delete the CR or scale it to zero and set `phase: Expired`, according to the spec.
+- **TTL**: compute the remaining TTL on every reconcile and return `ctrl.Result{RequeueAfter: remaining}`. On expiry, either delete the CR or scale it to zero and set `phase: Expired`, according to the spec. Time comes from the reconciler's injectable `Clock`; tests use a fake clock.
 - **Routing**: guard against HTTPRoute hostname collisions between previews.
 - New child resource types need `+kubebuilder:rbac` markers on the reconciler, followed by `make manifests`. The Gateway API types also have to be added to the scheme in `cmd/main.go` and in the test suites.
