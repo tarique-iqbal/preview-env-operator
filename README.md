@@ -3,8 +3,8 @@
 `preview-env-operator` is a Kubernetes operator that provisions and tears down isolated **preview environments** for pull
 requests and feature branches, all from a single `PreviewEnv` custom resource.
 
-> **Status: early development.** The project scaffold, the API versions and the webhooks are in place.
-> The `PreviewEnv` fields and the reconcile logic are being built. See [Roadmap](#roadmap).
+> **Status: early development.** The `PreviewEnv` API is defined: two versions, CEL validation and a lossless
+> conversion webhook. The reconciler doesn't create any resources yet. See [Roadmap](#roadmap).
 
 ## What it does
 
@@ -24,7 +24,9 @@ PreviewEnv "pr-1234"  ──▶  preview-env-operator
 PreviewEnv "pr-1234"  ◀──  status: phase, url, conditions
 ```
 
-Planned shape of the resource (`apps.portfolio.dev/v1beta1`). The fields are not final yet:
+## API
+
+`apps.portfolio.dev/v1beta1`, short names `pe` and `preview`:
 
 ```yaml
 apiVersion: apps.portfolio.dev/v1beta1
@@ -34,22 +36,56 @@ metadata:
 spec:
   source:
     prNumber: 1234
+    branch: feature/login
   image: ghcr.io/example/app:sha-abc123
   routing:
     host: pr-1234.preview.example.com
   expiration:
-    ttlSeconds: 86400        # 24h
+    ttlSeconds: 86400        # 1 day
 ```
+
+| Field | Required | Default | Rules |
+|---|---|---|---|
+| `source.branch`, `source.prNumber` | at least one | — | can't change after creation |
+| `image` | yes | — | no whitespace, ≤ 512 characters |
+| `replicas` | | `1` | 0–10 (0 pauses the preview) |
+| `port` | | `8080` | 1–65535 |
+| `expiration.ttlSeconds` | | `259200` (3 days) | 3600 (1 h) – 2592000 (30 d) |
+| `expiration.action` | | `Delete` | `Delete` or `ScaleToZero` |
+| `routing.host` | yes | — | lowercase DNS name, no wildcard, labels ≤ 63 characters |
+| `routing.gatewayRef` | | operator default | `name`, optional `namespace` |
+| `env` | | — | plain `name`/`value` pairs only (no Secret references), unique names, ≤ 64 |
+| `configMapRefs` | | — | ConfigMaps exposed as environment variables, ≤ 16 |
+
+The API server enforces all of these when the object is applied, through OpenAPI and CEL rules on the CRD.
+
+```sh
+kubectl get pe                # PHASE, URL, EXPIRES, AGE
+kubectl get pe -o wide        # adds IMAGE
+kubectl explain pe.spec       # field documentation
+```
+
+### API versions
+
+- **`v1beta1`** is the current version and the one stored in etcd.
+- **`v1alpha1`** is **deprecated** and still served, so kubectl prints a warning when it's used. It has a flat
+  shape (`branch`, `prNumber`, `ingressHost`, `ttlSeconds`, `envVars` as a map, `configMaps`). The conversion
+  webhook translates it to and from `v1beta1`.
+- **Conversion is lossless in both directions.** v1alpha1 has no field for `port`, `expiration.action`,
+  `routing.gatewayRef` or the order of `env`. When an object is read as v1alpha1, those values are kept in the
+  annotation `previewenv.portfolio.dev/conversion-data` and restored when it's written back, so editing a preview
+  through v1alpha1 doesn't reset them. A fuzz test round-trips 1000 random objects in each direction.
 
 ## Design
 
 - **Level-triggered, idempotent reconcile.** Child resources are applied with server-side apply or
   deterministic create/update checks. Reconciling unchanged state makes no writes.
-- **Ordered cleanup with a finalizer** (`previewenv.portfolio.dev/cleanup`). In-namespace children carry
-  owner references and are garbage-collected. Cross-namespace or external resources are removed before the
-  finalizer is released. Cleanup must not leave a stuck finalizer when an external dependency is down.
+- **Ordered cleanup with a finalizer** (`previewenv.portfolio.dev/cleanup`). A preview's resources live in
+  their own namespace, and owner references can't cross namespaces. So cleanup goes through the finalizer: it
+  deletes the preview namespace, and with it everything inside, before the finalizer is released. Cleanup must
+  not leave a stuck finalizer when an external dependency is down.
 - **TTL expiry.** Each reconcile computes the remaining lifetime and requeues for exactly that moment. On
-  expiry the preview is either deleted or scaled to zero and marked `Expired`.
+  expiry the preview is deleted (`Delete`, the default) or scaled to zero and marked `Expired` (`ScaleToZero`).
 - **Status through the status subresource only.** It reports `phase` (`Pending`, `Provisioning`, `Ready`,
   `Expired` or `Failed`), `url`, `observedGeneration` and the `Ready`, `RouteConfigured` and `QuotaApplied`
   conditions.
@@ -61,8 +97,8 @@ spec:
 ## Roadmap
 
 - [x] Project scaffold: API versions `v1alpha1` / `v1beta1`, conversion, defaulting and validating webhooks
-- [ ] `v1beta1` spec, status and CEL validation
-- [ ] `v1alpha1` fields and lossless hub/spoke conversion
+- [x] `v1beta1` spec, status and CEL validation
+- [x] `v1alpha1` fields and lossless hub/spoke conversion
 - [ ] Webhook defaulting and validation
 - [ ] Reconciler: finalizer, child resources, status and conditions, TTL requeue, watch predicates
 - [ ] Prometheus metrics, ServiceMonitor, Grafana dashboard
@@ -94,19 +130,40 @@ make test-e2e             # create a kind cluster, run test/e2e, delete the clus
 Run a single envtest suite or spec:
 
 ```sh
-export KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.37 --bin-dir bin -p path)"
+export KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.37 --bin-dir "$(pwd)/bin" -p path)"
 go test ./internal/controller/ -v -ginkgo.focus "PreviewEnv Controller"
 ```
 
 ### Project layout
 
 ```
-api/v1alpha1/            v1alpha1 types (spoke) and conversion to/from the hub
-api/v1beta1/             v1beta1 types (hub, storage version)
-internal/controller/     PreviewEnv reconciler
-internal/webhook/v1beta1 defaulting, validating and conversion webhooks
-config/                  Kustomize manifests (CRD, RBAC, manager, webhook, cert-manager, samples)
-test/e2e/                end-to-end suite (build tag e2e)
+preview-env-operator/
+├── api/
+│   ├── v1alpha1/              v1alpha1 types (spoke, deprecated)
+│   │                          conversion to/from v1beta1, with conversion and fuzz tests
+│   └── v1beta1/               v1beta1 types (hub, storage version), CRD schema tests
+├── cmd/
+│   └── main.go                manager entry point: registers the controller and webhooks
+├── config/                    Kustomize manifests
+│   ├── crd/                   generated CRD, conversion webhook patch
+│   ├── default/               entry point that combines the pieces below
+│   ├── manager/               the operator's Deployment
+│   ├── rbac/                  generated permissions
+│   ├── webhook/               webhook Service and configuration
+│   ├── certmanager/           TLS certificates for the webhooks
+│   ├── prometheus/            ServiceMonitor for metrics
+│   ├── network-policy/        restricts traffic to the operator
+│   └── samples/               example PreviewEnvs (v1alpha1 and v1beta1)
+├── internal/
+│   ├── controller/            PreviewEnv reconciler
+│   └── webhook/v1beta1/       defaulting and validating webhooks, conversion envtests
+├── test/
+│   ├── e2e/                   end-to-end suite on kind (build tag e2e)
+│   └── utils/                 e2e helpers
+├── hack/                      code-generation header
+├── Dockerfile
+├── Makefile
+└── PROJECT                    Kubebuilder metadata (generated)
 ```
 
 ## Deploy
