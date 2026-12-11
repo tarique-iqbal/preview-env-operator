@@ -9,6 +9,8 @@ import (
 	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	metav1ac "k8s.io/client-go/applyconfigurations/meta/v1"
 	networkingv1ac "k8s.io/client-go/applyconfigurations/networking/v1"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1ac "sigs.k8s.io/gateway-api/applyconfiguration/apis/v1"
 
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
 )
@@ -138,4 +140,27 @@ func desiredService(pe *appsv1beta1.PreviewEnv) *corev1ac.ServiceApplyConfigurat
 				WithPort(pe.Spec.Port).
 				WithTargetPort(intstr.FromString(portName)).
 				WithProtocol(corev1.ProtocolTCP)))
+}
+
+// desiredHTTPRoute attaches the preview's host to the shared Gateway and sends its
+// traffic to the Service. The caller makes sure spec.routing.gatewayRef is set.
+func desiredHTTPRoute(pe *appsv1beta1.PreviewEnv) *gatewayv1ac.HTTPRouteApplyConfiguration {
+	gw := pe.Spec.Routing.GatewayRef
+	parent := gatewayv1ac.ParentReference().
+		WithGroup(gatewayv1.GroupName).
+		WithKind("Gateway").
+		WithName(gatewayv1.ObjectName(gw.Name))
+	if gw.Namespace != "" {
+		parent.WithNamespace(gatewayv1.Namespace(gw.Namespace))
+	}
+	return gatewayv1ac.HTTPRoute(appName, NamespaceName(pe)).
+		WithLabels(ownerLabels(pe)).
+		WithAnnotations(ownerAnnotations(pe)).
+		WithSpec(gatewayv1ac.HTTPRouteSpec().
+			WithParentRefs(parent).
+			WithHostnames(gatewayv1.Hostname(pe.Spec.Routing.Host)).
+			WithRules(gatewayv1ac.HTTPRouteRule().
+				WithBackendRefs(gatewayv1ac.HTTPBackendRef().
+					WithName(appName).
+					WithPort(pe.Spec.Port))))
 }

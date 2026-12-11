@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
 )
@@ -191,5 +192,30 @@ func TestDesiredResourceQuota(t *testing.T) {
 	q := desiredResourceQuota(testPreviewEnv())
 	if q.Spec.Hard.Pods().Value() != 20 {
 		t.Errorf("pods = %v", q.Spec.Hard.Pods())
+	}
+}
+
+func TestDesiredHTTPRoute(t *testing.T) {
+	pe := testPreviewEnv()
+	route := desiredHTTPRoute(pe)
+	if *route.Namespace != "preview-team-a-pr-1" || route.Labels[LabelOwnerUID] != "uid-1" {
+		t.Errorf("namespace or owner label wrong: %s %v", *route.Namespace, route.Labels)
+	}
+	if len(route.Spec.Hostnames) != 1 || route.Spec.Hostnames[0] != "pr-1.preview.example.com" {
+		t.Errorf("hostnames = %v", route.Spec.Hostnames)
+	}
+	parent := route.Spec.ParentRefs[0]
+	if *parent.Group != gatewayv1.GroupName || *parent.Kind != "Gateway" ||
+		*parent.Name != "preview" || *parent.Namespace != "gateway-system" {
+		t.Errorf("parentRef = %+v", parent)
+	}
+	backend := route.Spec.Rules[0].BackendRefs[0]
+	if *backend.Name != appName || *backend.Port != 8080 {
+		t.Errorf("backendRef = %s:%d", *backend.Name, *backend.Port)
+	}
+
+	pe.Spec.Routing.GatewayRef.Namespace = ""
+	if got := desiredHTTPRoute(pe).Spec.ParentRefs[0]; got.Namespace != nil {
+		t.Errorf("parentRef namespace = %s, want unset", *got.Namespace)
 	}
 }
