@@ -17,7 +17,27 @@ spec:
     singular: previewenv
   scope: Namespaced
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.url
+      name: URL
+      type: string
+    - jsonPath: .status.expiresAt
+      name: Expires
+      type: date
+    - jsonPath: .spec.image
+      name: Image
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    deprecated: true
+    deprecationWarning: apps.portfolio.dev/v1alpha1 PreviewEnv is deprecated; use
+      apps.portfolio.dev/v1beta1
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: PreviewEnv is the Schema for the previewenvs API
@@ -42,25 +62,97 @@ spec:
           spec:
             description: spec defines the desired state of PreviewEnv
             properties:
-              foo:
-                description: foo is an example field of PreviewEnv. Edit previewenv_types.go
-                  to remove/update
+              branch:
+                description: branch is the git branch name, for example feature/login.
+                maxLength: 200
+                minLength: 1
+                pattern: ^[A-Za-z0-9._/-]+$
                 type: string
+              configMaps:
+                description: |-
+                  configMaps names ConfigMaps in the preview namespace whose keys are exposed
+                  to the container as environment variables.
+                items:
+                  maxLength: 253
+                  minLength: 1
+                  type: string
+                maxItems: 16
+                type: array
+                x-kubernetes-list-type: set
+              envVars:
+                additionalProperties:
+                  type: string
+                description: |-
+                  envVars are plain, non-secret environment variables for the container.
+                  Keys must be C identifiers.
+                maxProperties: 64
+                type: object
+                x-kubernetes-validations:
+                - message: envVars keys must be C identifiers of at most 128 characters
+                  rule: self.all(k, size(k) <= 128 && k.matches('^[A-Za-z_][A-Za-z0-9_]*$'))
+                - message: envVars values must be at most 4096 characters
+                  rule: self.all(k, size(self[k]) <= 4096)
+              image:
+                description: image is the container image to run, for example ghcr.io/org/app:sha-abc123.
+                maxLength: 512
+                minLength: 1
+                pattern: ^\S+$
+                type: string
+              ingressHost:
+                description: |-
+                  ingressHost is the public hostname of the preview, for example pr-1234.preview.example.com.
+                  Wildcards are not allowed.
+                maxLength: 253
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: host must be a lowercase DNS name without wildcards or
+                    a trailing dot
+                  rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+                - message: each host label must be at most 63 characters
+                  rule: self.split('.').all(l, size(l) <= 63)
+              prNumber:
+                description: prNumber is the pull request number.
+                format: int32
+                minimum: 1
+                type: integer
+              replicas:
+                default: 1
+                description: replicas is the number of pods to run. 0 pauses the preview.
+                format: int32
+                maximum: 10
+                minimum: 0
+                type: integer
+              ttlSeconds:
+                default: 259200
+                description: |-
+                  ttlSeconds is the lifetime in seconds, counted from creation.
+                  Allowed range: 3600 (1 hour) to 2592000 (30 days). Defaults to 259200 (3 days).
+                format: int32
+                type: integer
+                x-kubernetes-validations:
+                - message: ttlSeconds must be between 3600 (1h) and 2592000 (30d)
+                  rule: self >= 3600 && self <= 2592000
+            required:
+            - image
+            - ingressHost
             type: object
+            x-kubernetes-validations:
+            - message: at least one of branch or prNumber must be set
+              rule: has(self.branch) || has(self.prNumber)
+            - message: branch is immutable
+              rule: has(self.branch) == has(oldSelf.branch) && (!has(self.branch)
+                || self.branch == oldSelf.branch)
+            - message: prNumber is immutable
+              rule: has(self.prNumber) == has(oldSelf.prNumber) && (!has(self.prNumber)
+                || self.prNumber == oldSelf.prNumber)
           status:
             description: status defines the observed state of PreviewEnv
             properties:
               conditions:
                 description: |-
                   conditions represent the current state of the PreviewEnv resource.
-                  Each condition has a unique type and reflects the status of a specific aspect of the resource.
-
-                  Standard condition types include:
-                  - "Available": the resource is fully functional
-                  - "Progressing": the resource is being created or updated
-                  - "Degraded": the resource failed to reach or maintain its desired state
-
-                  The status of each condition is one of True, False, or Unknown.
+                  Condition types are Ready, RouteConfigured and QuotaApplied.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -119,6 +211,33 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              expiresAt:
+                description: expiresAt is when the TTL runs out (creation time + spec.ttlSeconds).
+                format: date-time
+                type: string
+              namespace:
+                description: namespace is the name of the namespace created for this
+                  preview.
+                maxLength: 63
+                type: string
+              observedGeneration:
+                description: observedGeneration is the metadata.generation the status
+                  was computed for.
+                format: int64
+                type: integer
+              phase:
+                description: phase is a high-level summary of the preview's lifecycle.
+                enum:
+                - Pending
+                - Provisioning
+                - Ready
+                - Expired
+                - Failed
+                type: string
+              url:
+                description: url is the preview's public URL once routing is configured.
+                maxLength: 2048
+                type: string
             type: object
         required:
         - spec

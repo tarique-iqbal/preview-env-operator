@@ -4,6 +4,13 @@ metadata:
   labels:
     app.kubernetes.io/name: preview-env-operator
     app.kubernetes.io/managed-by: kustomize
-  name: previewenv-sample
+  name: previewenv-sample-v1alpha1
 spec:
-  # TODO(user): Add fields here
+  prNumber: 1233
+  branch: feature/signup
+  image: ghcr.io/example/app:sha-abc122
+  replicas: 1
+  ttlSeconds: 86400 # 1 day
+  ingressHost: pr-1233.preview.example.com
+  envVars:
+    FEATURE_SIGNUP: "on"

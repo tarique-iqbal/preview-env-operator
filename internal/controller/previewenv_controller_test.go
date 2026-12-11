@@ -38,7 +38,11 @@ var _ = Describe("PreviewEnv Controller", func() {
 						Name:      resourceName,
 						Namespace: resourceNamespace,
 					},
-					// TODO(user): Specify other spec details if needed.
+					Spec: appsv1alpha1.PreviewEnvSpec{
+						PRNumber:    1,
+						Image:       "ghcr.io/example/app:latest",
+						IngressHost: "pr-1.preview.example.com",
+					},
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
 			}
