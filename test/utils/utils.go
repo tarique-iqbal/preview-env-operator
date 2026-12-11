@@ -15,6 +15,11 @@ const (
 	certmanagerVersion = "v1.21.1"
 	certmanagerURLTmpl = "https://github.com/cert-manager/cert-manager/releases/download/%s/cert-manager.yaml"
 
+	// gatewayAPIVersion must match sigs.k8s.io/gateway-api in go.mod.
+	gatewayAPIVersion  = "v1.6.3"
+	gatewayAPIURLTmpl  = "https://github.com/kubernetes-sigs/gateway-api/releases/download/%s/standard-install.yaml"
+	gatewayAPIRouteCRD = "httproutes.gateway.networking.k8s.io"
+
 	defaultKindBinary  = "kind"
 	defaultKindCluster = "kind"
 )
@@ -82,6 +87,37 @@ func InstallCertManager() error {
 
 	_, err := Run(cmd)
 	return err
+}
+
+// InstallGatewayAPICRDs installs the standard-channel Gateway API CRDs. The operator
+// refuses to start without them.
+func InstallGatewayAPICRDs() error {
+	url := fmt.Sprintf(gatewayAPIURLTmpl, gatewayAPIVersion)
+	// Server-side apply: the CRDs are too large for the last-applied annotation.
+	cmd := exec.Command("kubectl", "apply", "--server-side", "-f", url)
+	if _, err := Run(cmd); err != nil {
+		return err
+	}
+	cmd = exec.Command("kubectl", "wait", "crd/"+gatewayAPIRouteCRD,
+		"--for", "condition=Established", "--timeout", "1m")
+	_, err := Run(cmd)
+	return err
+}
+
+// UninstallGatewayAPICRDs removes the Gateway API CRDs.
+func UninstallGatewayAPICRDs() {
+	url := fmt.Sprintf(gatewayAPIURLTmpl, gatewayAPIVersion)
+	cmd := exec.Command("kubectl", "delete", "--ignore-not-found", "-f", url)
+	if _, err := Run(cmd); err != nil {
+		warnError(err)
+	}
+}
+
+// IsGatewayAPICRDsInstalled reports whether the HTTPRoute CRD exists.
+func IsGatewayAPICRDsInstalled() bool {
+	cmd := exec.Command("kubectl", "get", "crd", gatewayAPIRouteCRD)
+	_, err := Run(cmd)
+	return err == nil
 }
 
 // IsCertManagerCRDsInstalled checks if any Cert Manager CRDs are installed
