@@ -3,8 +3,8 @@
 `preview-env-operator` is a Kubernetes operator that provisions and tears down isolated **preview environments** for pull
 requests and feature branches, all from a single `PreviewEnv` custom resource.
 
-> **Status: early development.** The `PreviewEnv` API is defined: two versions, CEL validation and a lossless
-> conversion webhook. The reconciler doesn't create any resources yet. See [Roadmap](#roadmap).
+> **Status: early development.** The API, the webhooks and the reconciler work and are covered by envtest
+> tests. Metrics, an end-to-end test on kind and release packaging are still to come. See [Roadmap](#roadmap).
 
 ## What it does
 
@@ -80,10 +80,17 @@ kubectl explain pe.spec       # field documentation
 
 - **Level-triggered, idempotent reconcile.** Child resources are applied with server-side apply or
   deterministic create/update checks. Reconciling unchanged state makes no writes.
-- **Ordered cleanup with a finalizer** (`previewenv.portfolio.dev/cleanup`). A preview's resources live in
-  their own namespace, and owner references can't cross namespaces. So cleanup goes through the finalizer: it
-  deletes the preview namespace, and with it everything inside, before the finalizer is released. Cleanup must
-  not leave a stuck finalizer when an external dependency is down.
+- **One namespace per preview**, `preview-<namespace>-<name>`, with Pod Security `restricted` enforced. Images
+  must run as a non-root user: the stock `nginx` image is rejected, `nginxinc/nginx-unprivileged` works.
+- **Cleanup with a finalizer** (`previewenv.portfolio.dev/cleanup`). Owner references can't cross namespaces, so
+  children are tracked by labels and an owner annotation instead. On deletion the operator deletes the preview
+  namespace, and with it everything inside, then releases the finalizer. If the namespace is still terminating
+  after `--cleanup-timeout` (default 10m), the finalizer is released anyway, so nothing hangs forever.
+- **Namespace safety.** An existing namespace that the operator didn't create for this PreviewEnv is never
+  adopted, changed or deleted. The PreviewEnv reports `Failed` with reason `NamespaceConflict` instead.
+- **Host conflicts.** Two previews can't share a host. The webhook rejects duplicates at admission, and the
+  controller has the final say: the oldest PreviewEnv keeps the host, the others report `Failed` with reason
+  `HostConflict` and get no route. When the owner is deleted or moves, the next in line takes over.
 - **TTL expiry.** Each reconcile computes the remaining lifetime and requeues for exactly that moment. On
   expiry the preview is deleted (`Delete`, the default) or scaled to zero and marked `Expired` (`ScaleToZero`).
 - **Status through the status subresource only.** It reports `phase` (`Pending`, `Provisioning`, `Ready`,
@@ -99,8 +106,9 @@ kubectl explain pe.spec       # field documentation
 - [x] Project scaffold: API versions `v1alpha1` / `v1beta1`, conversion, defaulting and validating webhooks
 - [x] `v1beta1` spec, status and CEL validation
 - [x] `v1alpha1` fields and lossless hub/spoke conversion
-- [ ] Webhook defaulting and validation
-- [ ] Reconciler: finalizer, child resources, status and conditions, TTL requeue, watch predicates
+- [x] Webhook defaulting and validation
+- [x] Reconciler: finalizer, child resources, status and conditions, TTL requeue, watch predicates
+- [x] Gateway API routing and host conflict resolution
 - [ ] Prometheus metrics, ServiceMonitor, Grafana dashboard
 - [ ] End-to-end test on kind: routing and cleanup
 
@@ -112,7 +120,8 @@ kubectl explain pe.spec       # field documentation
   (`GOTOOLCHAIN=auto`).
 - Docker, kubectl and [kind](https://kind.sigs.k8s.io/) for the end-to-end tests.
 - A Kubernetes cluster with [cert-manager](https://cert-manager.io/) (webhook certificates) and the
-  [Gateway API](https://gateway-api.sigs.k8s.io/) CRDs plus a Gateway implementation (routing).
+  [Gateway API](https://gateway-api.sigs.k8s.io/) CRDs plus a Gateway implementation (routing). See
+  [Routing](#routing).
 
 Tools such as controller-gen, kustomize, setup-envtest and golangci-lint are installed into `bin/` by the
 Makefile on first use.
@@ -155,7 +164,8 @@ preview-env-operator/
 │   ├── network-policy/        restricts traffic to the operator
 │   └── samples/               example PreviewEnvs (v1alpha1 and v1beta1)
 ├── internal/
-│   ├── controller/            PreviewEnv reconciler
+│   ├── controller/            PreviewEnv reconciler: child resources, routing, status, cleanup
+│   ├── index/                 cache field index on spec.routing.host
 │   └── webhook/v1beta1/       defaulting and validating webhooks, conversion envtests
 ├── test/
 │   ├── e2e/                   end-to-end suite on kind (build tag e2e)
@@ -165,6 +175,52 @@ preview-env-operator/
 ├── Makefile
 └── PROJECT                    Kubebuilder metadata (generated)
 ```
+
+## Routing
+
+The operator doesn't run a Gateway. It attaches one HTTPRoute per preview to a shared Gateway that the cluster
+admin provides:
+
+1. Install the Gateway API CRDs (standard channel) and a Gateway implementation, such as Envoy Gateway, Istio or
+   Cilium. **The operator refuses to start without the CRDs.**
+2. Create a Gateway that accepts routes from preview namespaces. The operator labels each one
+   `previewenv.portfolio.dev/preview: "true"`. TLS ends at the Gateway, so `status.url` is always `https://`.
+
+   ```yaml
+   apiVersion: gateway.networking.k8s.io/v1
+   kind: Gateway
+   metadata:
+     name: preview
+     namespace: gateway-system
+   spec:
+     gatewayClassName: <your-gateway-class>
+     listeners:
+       - name: https
+         protocol: HTTPS
+         port: 443
+         hostname: "*.preview.example.com"
+         tls:
+           certificateRefs:
+             - name: preview-wildcard-tls
+         allowedRoutes:
+           namespaces:
+             from: Selector
+             selector:
+               matchLabels:
+                 previewenv.portfolio.dev/preview: "true"
+   ```
+3. Point the operator at it with `--default-gateway=gateway-system/preview`, or set `spec.routing.gatewayRef` in
+   each PreviewEnv.
+
+`RouteConfigured` reports what the Gateway answered:
+
+| Reason | Meaning |
+|---|---|
+| `Accepted` | the Gateway accepted the route; `status.url` is set |
+| `Pending` | the Gateway hasn't answered yet |
+| `NoGateway` | no `gatewayRef` and no `--default-gateway` (phase `Failed`) |
+| `HostConflict` | an older PreviewEnv holds the host (phase `Failed`) |
+| the Gateway's own reason, e.g. `NotAllowedByListeners` | the Gateway rejected the route (phase `Failed`) |
 
 ## Deploy
 
