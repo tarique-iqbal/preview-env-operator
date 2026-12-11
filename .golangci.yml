@@ -52,6 +52,10 @@ linters:
           - dupl
           - lll
         path: internal/*
+      # Repeated literals in test fixtures are clearer inline than as constants.
+      - linters:
+          - goconst
+        path: _test\.go
     paths:
       - third_party$
       - builtin$
