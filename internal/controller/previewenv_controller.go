@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -25,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
 )
@@ -49,6 +52,9 @@ type PreviewEnvReconciler struct {
 	Clock clock.PassiveClock
 	// CleanupTimeout bounds how long deletion waits for the preview namespace.
 	CleanupTimeout time.Duration
+	// HostReader lists PreviewEnvs by host. It must be backed by a cache that has the
+	// internal/index field index, such as the manager's cache.
+	HostReader client.Reader
 }
 
 // +kubebuilder:rbac:groups=apps.portfolio.dev,resources=previewenvs,verbs=get;list;watch;create;update;patch;delete
@@ -56,11 +62,13 @@ type PreviewEnvReconciler struct {
 // +kubebuilder:rbac:groups=apps.portfolio.dev,resources=previewenvs/finalizers,verbs=update
 // +kubebuilder:rbac:groups=core,resources=namespaces;services;resourcequotas,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile moves the cluster towards the state a PreviewEnv asks for: a preview
-// namespace holding a quota, a network policy, the app's Deployment and its Service.
+// namespace holding a quota, a network policy, the app's Deployment, its Service and an
+// HTTPRoute on the shared Gateway.
 // It also expires the preview when its TTL runs out and cleans up on deletion.
 func (r *PreviewEnvReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -109,6 +117,9 @@ func (r *PreviewEnvReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	if err := r.applyChildren(ctx, pe, &obs); err != nil {
+		return ctrl.Result{}, err
+	}
+	if obs.route, err = r.reconcileRoute(ctx, pe); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.updateStatus(ctx, pe, obs, expiresAt); err != nil {
@@ -214,10 +225,60 @@ func (r *PreviewEnvReconciler) updateStatus(ctx context.Context, pe *appsv1beta1
 		r.Recorder.Eventf(pe, nil, corev1.EventTypeNormal, "ScaledToZero", "Expire",
 			"TTL ran out; scaled the preview to zero")
 	case appsv1beta1.PhaseFailed:
-		r.Recorder.Eventf(pe, nil, corev1.EventTypeWarning, ReasonNamespaceConflict, "Reconcile",
-			"%s", obs.namespaceConflict)
+		ready := meta.FindStatusCondition(status.Conditions, appsv1beta1.ConditionReady)
+		r.Recorder.Eventf(pe, nil, corev1.EventTypeWarning, ready.Reason, "Reconcile", "%s", ready.Message)
 	}
 	return nil
+}
+
+// reconcileRoute applies the HTTPRoute, unless the preview has no Gateway or another
+// PreviewEnv holds its host. In those cases an existing route is removed.
+func (r *PreviewEnvReconciler) reconcileRoute(ctx context.Context, pe *appsv1beta1.PreviewEnv) (routeState, error) {
+	gw := pe.Spec.Routing.GatewayRef
+	if gw == nil {
+		return routeState{status: metav1.ConditionFalse, reason: ReasonNoGateway, failed: true,
+			message: "spec.routing.gatewayRef is not set and the operator has no default Gateway"}, r.deleteRoute(ctx, pe)
+	}
+
+	conflict, err := hostConflict(ctx, r.hostReader(), pe)
+	if err != nil {
+		return routeState{}, err
+	}
+	if conflict != "" {
+		return routeState{status: metav1.ConditionFalse, reason: ReasonHostConflict, message: conflict, failed: true},
+			r.deleteRoute(ctx, pe)
+	}
+
+	desired := desiredHTTPRoute(pe)
+	if err := r.apply(ctx, desired); err != nil {
+		return routeState{}, err
+	}
+	// Apply wrote the server's answer into desired. Read its status as the typed object.
+	raw, err := json.Marshal(desired)
+	if err != nil {
+		return routeState{}, err
+	}
+	route := &gatewayv1.HTTPRoute{}
+	if err := json.Unmarshal(raw, route); err != nil {
+		return routeState{}, err
+	}
+	return routeStateFrom(route, gw), nil
+}
+
+func (r *PreviewEnvReconciler) deleteRoute(ctx context.Context, pe *appsv1beta1.PreviewEnv) error {
+	route := &gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: NamespaceName(pe), Name: appName}}
+	if err := r.Delete(ctx, route); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	logf.FromContext(ctx).Info("Deleted HTTPRoute", "namespace", route.Namespace)
+	return nil
+}
+
+func (r *PreviewEnvReconciler) hostReader() client.Reader {
+	if r.HostReader == nil {
+		return r.Client
+	}
+	return r.HostReader
 }
 
 func (r *PreviewEnvReconciler) clock() clock.PassiveClock {
@@ -242,6 +303,8 @@ func (r *PreviewEnvReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Service{}, toOwner, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&corev1.ResourceQuota{}, toOwner, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&networkingv1.NetworkPolicy{}, toOwner, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&gatewayv1.HTTPRoute{}, toOwner, builder.WithPredicates(routeChanged)).
+		Watches(&appsv1beta1.PreviewEnv{}, hostPeers(r.hostReader())).
 		Named("previewenv").
 		Complete(r)
 }
@@ -256,5 +319,6 @@ func CacheByObject() map[client.Object]cache.ByObject {
 		&corev1.Service{}:             managed,
 		&corev1.ResourceQuota{}:       managed,
 		&networkingv1.NetworkPolicy{}: managed,
+		&gatewayv1.HTTPRoute{}:        managed,
 	}
 }

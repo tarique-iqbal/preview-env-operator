@@ -24,13 +24,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
 )
 
-// envtest runs only the API server: no kubelet, no Deployment controller and no
-// namespace controller. The tests call Reconcile directly and play those parts
-// themselves, by patching Deployment status and finalizing namespaces.
+// envtest runs only the API server: no kubelet, no Deployment controller, no namespace
+// controller and no Gateway controller. The tests call Reconcile directly and play those
+// parts themselves, by patching Deployment and HTTPRoute status and finalizing namespaces.
 
 const testTTL = 3600 // the minimum the schema allows
 
@@ -53,6 +54,7 @@ func newHarness() *harness {
 			Recorder:       rec,
 			Clock:          clk,
 			CleanupTimeout: DefaultCleanupTimeout,
+			HostReader:     hostCache,
 		},
 		clock:    clk,
 		recorder: rec,
@@ -113,6 +115,57 @@ func (h *harness) markAvailable() {
 	dep.Status.ReadyReplicas = *dep.Spec.Replicas
 	dep.Status.AvailableReplicas = *dep.Spec.Replicas
 	Expect(k8sClient.Status().Update(ctx, dep)).To(Succeed())
+}
+
+func (h *harness) route() *gatewayv1.HTTPRoute {
+	route := &gatewayv1.HTTPRoute{}
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: h.namespace(), Name: appName}, route)).To(Succeed())
+	return route
+}
+
+func (h *harness) hasRoute() bool {
+	err := k8sClient.Get(ctx, types.NamespacedName{Namespace: h.namespace(), Name: appName}, &gatewayv1.HTTPRoute{})
+	if apierrors.IsNotFound(err) {
+		return false
+	}
+	Expect(err).NotTo(HaveOccurred())
+	return true
+}
+
+// setRouteStatus plays the Gateway controller: it answers for gateway-system/preview.
+func (h *harness) setRouteStatus(accepted metav1.ConditionStatus, reason string) {
+	route := h.route()
+	now := metav1.Now()
+	route.Status.Parents = []gatewayv1.RouteParentStatus{{
+		ParentRef: gatewayv1.ParentReference{
+			Group:     new(gatewayv1.Group(gatewayv1.GroupName)),
+			Kind:      new(gatewayv1.Kind("Gateway")),
+			Namespace: new(gatewayv1.Namespace("gateway-system")),
+			Name:      "preview",
+		},
+		ControllerName: "example.com/gateway-controller",
+		Conditions: []metav1.Condition{
+			{Type: string(gatewayv1.RouteConditionAccepted), Status: accepted, Reason: reason,
+				Message: "set by the test", ObservedGeneration: route.Generation, LastTransitionTime: now},
+			{Type: string(gatewayv1.RouteConditionResolvedRefs), Status: metav1.ConditionTrue, Reason: "ResolvedRefs",
+				Message: "set by the test", ObservedGeneration: route.Generation, LastTransitionTime: now},
+		},
+	}}
+	Expect(k8sClient.Status().Update(ctx, route)).To(Succeed())
+}
+
+// waitForHostCache waits until the host cache has seen pe at its current version, so
+// host lookups in Reconcile see it.
+func waitForHostCache(key types.NamespacedName) {
+	want := &appsv1beta1.PreviewEnv{}
+	Expect(k8sClient.Get(ctx, key, want)).To(Succeed())
+	Eventually(func() string {
+		got := &appsv1beta1.PreviewEnv{}
+		if err := hostCache.Get(ctx, key, got); err != nil {
+			return ""
+		}
+		return got.ResourceVersion
+	}).Should(Equal(want.ResourceVersion))
 }
 
 // expectEvent drains the recorder until it finds an event containing want.
@@ -188,15 +241,25 @@ var _ = Describe("PreviewEnv Controller", func() {
 		Expect(res.RequeueAfter).To(Equal(pe.Status.ExpiresAt.Sub(h.clock.Now())))
 	})
 
-	It("becomes Ready when the Deployment has available pods", func() {
+	It("becomes Ready when the pods are available and the Gateway accepts the route", func() {
 		h.create(nil)
 		h.reconcile()
 		h.markAvailable()
 		h.reconcile()
 
+		By("staying Provisioning while the route is pending")
 		pe := h.get()
+		Expect(pe.Status.Phase).To(Equal(appsv1beta1.PhaseProvisioning))
+		Expect(condition(pe, appsv1beta1.ConditionRouteConfigured).Reason).To(Equal(ReasonRoutePending))
+		Expect(pe.Status.URL).To(BeEmpty())
+
+		h.setRouteStatus(metav1.ConditionTrue, "Accepted")
+		h.reconcile()
+		pe = h.get()
 		Expect(pe.Status.Phase).To(Equal(appsv1beta1.PhaseReady))
 		Expect(condition(pe, appsv1beta1.ConditionReady).Status).To(Equal(metav1.ConditionTrue))
+		Expect(condition(pe, appsv1beta1.ConditionRouteConfigured).Status).To(Equal(metav1.ConditionTrue))
+		Expect(pe.Status.URL).To(Equal("https://" + pe.Spec.Routing.Host))
 		h.expectEvent("Ready")
 	})
 
@@ -204,7 +267,9 @@ var _ = Describe("PreviewEnv Controller", func() {
 		h.create(nil)
 		h.reconcile()
 		h.markAvailable()
+		h.setRouteStatus(metav1.ConditionTrue, "Accepted")
 		h.reconcile()
+		Expect(h.get().Status.Phase).To(Equal(appsv1beta1.PhaseReady))
 
 		ns := h.namespace()
 		objects := []client.Object{
@@ -214,6 +279,7 @@ var _ = Describe("PreviewEnv Controller", func() {
 			&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: networkPolicyName}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: appName}},
 			&corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: appName}},
+			&gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: appName}},
 		}
 		versions := func() []string {
 			out := make([]string, 0, len(objects))
@@ -353,6 +419,111 @@ var _ = Describe("PreviewEnv Controller", func() {
 		h.reconcile()
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, h.key, &appsv1beta1.PreviewEnv{}))).To(BeTrue())
 		h.expectEvent("CleanupTimeout")
+	})
+
+	It("creates an HTTPRoute that attaches the host to the Gateway", func() {
+		h.create(nil)
+		h.reconcile()
+
+		route := h.route()
+		pe := h.get()
+		Expect(route.Labels).To(HaveKeyWithValue(LabelOwnerUID, string(pe.UID)))
+		Expect(route.Spec.Hostnames).To(ConsistOf(gatewayv1.Hostname(pe.Spec.Routing.Host)))
+		Expect(route.Spec.ParentRefs).To(HaveLen(1))
+		Expect(string(route.Spec.ParentRefs[0].Name)).To(Equal("preview"))
+		Expect(string(*route.Spec.ParentRefs[0].Namespace)).To(Equal("gateway-system"))
+		backend := route.Spec.Rules[0].BackendRefs[0]
+		Expect(string(backend.Name)).To(Equal(appName))
+		Expect(*backend.Port).To(Equal(pe.Spec.Port))
+	})
+
+	It("fails when the Gateway rejects the route", func() {
+		h.create(nil)
+		h.reconcile()
+		h.markAvailable()
+		h.setRouteStatus(metav1.ConditionFalse, "NotAllowedByListeners")
+		h.reconcile()
+
+		pe := h.get()
+		Expect(pe.Status.Phase).To(Equal(appsv1beta1.PhaseFailed))
+		Expect(condition(pe, appsv1beta1.ConditionRouteConfigured).Reason).To(Equal("NotAllowedByListeners"))
+		Expect(condition(pe, appsv1beta1.ConditionReady).Reason).To(Equal(ReasonRouteRejected))
+		Expect(pe.Status.URL).To(BeEmpty())
+		h.expectEvent(ReasonRouteRejected)
+	})
+
+	It("fails without a Gateway and creates no route", func() {
+		h.create(func(pe *appsv1beta1.PreviewEnv) { pe.Spec.Routing.GatewayRef = nil })
+		h.reconcile()
+
+		pe := h.get()
+		Expect(pe.Status.Phase).To(Equal(appsv1beta1.PhaseFailed))
+		Expect(condition(pe, appsv1beta1.ConditionRouteConfigured).Reason).To(Equal(ReasonNoGateway))
+		Expect(h.hasRoute()).To(BeFalse())
+		By("still running the workload")
+		h.deployment()
+	})
+
+	It("gives a contested host to the oldest PreviewEnv, and hands it over when that one goes", func() {
+		team := fmt.Sprintf("team-%d", peCounter.Add(1))
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: team}})).To(Succeed())
+		host := fmt.Sprintf("shared-%d.preview.example.com", peCounter.Add(1))
+
+		older := h
+		older.create(func(pe *appsv1beta1.PreviewEnv) { pe.Spec.Routing.Host = host })
+		// creationTimestamp has one-second precision: make the order unambiguous.
+		time.Sleep(1100 * time.Millisecond)
+		newer := newHarness()
+		newer.create(func(pe *appsv1beta1.PreviewEnv) {
+			pe.Namespace = team
+			pe.Spec.Routing.Host = host
+		})
+		waitForHostCache(older.key)
+		waitForHostCache(newer.key)
+
+		older.reconcile()
+		newer.reconcile()
+		Expect(older.hasRoute()).To(BeTrue())
+		Expect(newer.hasRoute()).To(BeFalse())
+		pe := newer.get()
+		Expect(pe.Status.Phase).To(Equal(appsv1beta1.PhaseFailed))
+		hc := condition(pe, appsv1beta1.ConditionRouteConfigured)
+		Expect(hc.Reason).To(Equal(ReasonHostConflict))
+		Expect(hc.Message).To(ContainSubstring(older.key.String()))
+		newer.expectEvent(ReasonHostConflict)
+		By("keeping the loser's pods running")
+		Expect(*newer.deployment().Spec.Replicas).To(Equal(int32(1)))
+
+		By("handing the host over once the older one is being deleted")
+		Expect(k8sClient.Delete(ctx, older.get())).To(Succeed())
+		waitForHostCache(older.key)
+		newer.reconcile()
+		Expect(newer.hasRoute()).To(BeTrue())
+		Expect(condition(newer.get(), appsv1beta1.ConditionRouteConfigured).Reason).To(Equal(ReasonRoutePending))
+	})
+
+	It("frees a contested host when the loser moves to another host", func() {
+		host := fmt.Sprintf("shared-%d.preview.example.com", peCounter.Add(1))
+		older := h
+		older.create(func(pe *appsv1beta1.PreviewEnv) { pe.Spec.Routing.Host = host })
+		time.Sleep(1100 * time.Millisecond)
+		newer := newHarness()
+		newer.create(func(pe *appsv1beta1.PreviewEnv) { pe.Spec.Routing.Host = host })
+		waitForHostCache(older.key)
+		waitForHostCache(newer.key)
+		newer.reconcile()
+		Expect(newer.hasRoute()).To(BeFalse())
+
+		pe := newer.get()
+		pe.Spec.Routing.Host = "moved-" + host
+		Expect(k8sClient.Update(ctx, pe)).To(Succeed())
+		waitForHostCache(newer.key)
+		newer.reconcile()
+		Expect(newer.hasRoute()).To(BeTrue())
+		Expect(newer.route().Spec.Hostnames).To(ConsistOf(gatewayv1.Hostname("moved-" + host)))
+
+		older.reconcile()
+		Expect(older.route().Spec.Hostnames).To(ConsistOf(gatewayv1.Hostname(host)))
 	})
 
 	It("registers its watches with a manager", func() {

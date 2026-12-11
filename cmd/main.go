@@ -12,6 +12,7 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -187,6 +188,14 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Routing is the point of a preview: without the Gateway API CRDs, stop here with a
+	// clear message instead of failing later on the HTTPRoute watch.
+	if _, err := mgr.GetRESTMapper().RESTMapping(
+		schema.GroupKind{Group: gatewayv1.GroupName, Kind: "HTTPRoute"}, gatewayv1.GroupVersion.Version); err != nil {
+		setupLog.Error(err, "Gateway API CRDs are not installed; install them before starting the operator")
+		os.Exit(1)
+	}
+
 	if err := index.Setup(context.Background(), mgr); err != nil {
 		setupLog.Error(err, "Failed to set up field indexes")
 		os.Exit(1)
@@ -197,6 +206,7 @@ func main() {
 		Scheme:         mgr.GetScheme(),
 		Recorder:       mgr.GetEventRecorder("previewenv-controller"),
 		CleanupTimeout: cleanupTimeout,
+		HostReader:     mgr.GetCache(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "previewenv")
 		os.Exit(1)

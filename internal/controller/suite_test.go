@@ -3,7 +3,9 @@ package controller
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -12,12 +14,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
+	"github.com/tarique-iqbal/preview-env-operator/internal/index"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -30,6 +35,9 @@ var (
 	testEnv   *envtest.Environment
 	cfg       *rest.Config
 	k8sClient client.Client
+	// hostCache is an informer cache with the host field index, like the manager's.
+	// The reconciler lists PreviewEnvs by host through it.
+	hostCache cache.Cache
 	// scheme holds only v1beta1 of the API. With both versions in it, envtest would wire
 	// up a conversion webhook that this suite does not run.
 	scheme = runtime.NewScheme()
@@ -49,12 +57,16 @@ var _ = BeforeSuite(func() {
 	var err error
 	Expect(clientgoscheme.AddToScheme(scheme)).To(Succeed())
 	Expect(appsv1beta1.AddToScheme(scheme)).To(Succeed())
+	Expect(gatewayv1.Install(scheme)).To(Succeed())
 
 	// +kubebuilder:scaffold:scheme
 
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths: []string{
+			filepath.Join("..", "..", "config", "crd", "bases"),
+			gatewayAPICRD("gateway.networking.k8s.io_httproutes.yaml"),
+		},
 		ErrorIfCRDPathMissing: true,
 		Scheme:                scheme,
 	}
@@ -72,7 +84,28 @@ var _ = BeforeSuite(func() {
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
+
+	hostCache, err = cache.New(cfg, cache.Options{Scheme: scheme})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(hostCache.IndexField(ctx, &appsv1beta1.PreviewEnv{}, index.PreviewEnvHost,
+		index.PreviewEnvHostValue)).To(Succeed())
+	go func() {
+		defer GinkgoRecover()
+		Expect(hostCache.Start(ctx)).To(Succeed())
+	}()
+	// Getting the informer starts it; wait until it has synced.
+	_, err = hostCache.GetInformer(ctx, &appsv1beta1.PreviewEnv{})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(hostCache.WaitForCacheSync(ctx)).To(BeTrue())
 })
+
+// gatewayAPICRD returns the path of a standard-channel Gateway API CRD in the module
+// cache, so the CRDs always match the Go types in go.mod.
+func gatewayAPICRD(file string) string {
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/gateway-api").Output()
+	Expect(err).NotTo(HaveOccurred())
+	return filepath.Join(strings.TrimSpace(string(out)), "config", "crd", "standard", file)
+}
 
 var _ = AfterSuite(func() {
 	By("tearing down the test environment")

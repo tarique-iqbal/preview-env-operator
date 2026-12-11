@@ -5,6 +5,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
 // previewEnvChanged passes spec changes and the start of deletion. Status and
@@ -41,5 +42,18 @@ var namespaceChanged = predicate.Funcs{
 	UpdateFunc: func(e event.UpdateEvent) bool {
 		return !equality.Semantic.DeepEqual(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) ||
 			e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero()
+	},
+}
+
+// routeChanged passes spec changes and changes to the Gateway's answer in status.parents.
+var routeChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		oldRoute, okOld := e.ObjectOld.(*gatewayv1.HTTPRoute)
+		newRoute, okNew := e.ObjectNew.(*gatewayv1.HTTPRoute)
+		if !okOld || !okNew {
+			return false
+		}
+		return oldRoute.Generation != newRoute.Generation ||
+			!equality.Semantic.DeepEqual(oldRoute.Status.Parents, newRoute.Status.Parents)
 	},
 }

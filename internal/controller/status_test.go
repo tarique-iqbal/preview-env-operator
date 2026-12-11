@@ -10,6 +10,11 @@ import (
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
 )
 
+var (
+	accepted = routeState{status: metav1.ConditionTrue, reason: ReasonRouteAccepted, message: "accepted"}
+	pending  = routeState{status: metav1.ConditionFalse, reason: ReasonRoutePending, message: "pending"}
+)
+
 func TestComputeStatus(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -19,6 +24,7 @@ func TestComputeStatus(t *testing.T) {
 		reason     string
 		quota      metav1.ConditionStatus
 		hasNsField bool
+		url        bool
 	}{
 		{
 			name:  "pods not available yet",
@@ -33,9 +39,36 @@ func TestComputeStatus(t *testing.T) {
 			quota: metav1.ConditionTrue, hasNsField: true,
 		},
 		{
-			name:  "available",
-			obs:   observation{desiredReplicas: 2, availableReplicas: 1, deploymentCurrent: true},
+			name:  "available and routed",
+			obs:   observation{desiredReplicas: 2, availableReplicas: 1, deploymentCurrent: true, route: accepted},
 			phase: appsv1beta1.PhaseReady, ready: metav1.ConditionTrue, reason: ReasonAvailable,
+			quota: metav1.ConditionTrue, hasNsField: true, url: true,
+		},
+		{
+			name:  "available, route pending",
+			obs:   observation{desiredReplicas: 1, availableReplicas: 1, deploymentCurrent: true, route: pending},
+			phase: appsv1beta1.PhaseProvisioning, ready: metav1.ConditionFalse, reason: ReasonProgressing,
+			quota: metav1.ConditionTrue, hasNsField: true,
+		},
+		{
+			name: "route rejected",
+			obs: observation{desiredReplicas: 1, availableReplicas: 1, deploymentCurrent: true,
+				route: routeState{status: metav1.ConditionFalse, reason: "NotAllowedByListeners", failed: true}},
+			phase: appsv1beta1.PhaseFailed, ready: metav1.ConditionFalse, reason: ReasonRouteRejected,
+			quota: metav1.ConditionTrue, hasNsField: true,
+		},
+		{
+			name: "host conflict",
+			obs: observation{desiredReplicas: 1, deploymentCurrent: true,
+				route: routeState{status: metav1.ConditionFalse, reason: ReasonHostConflict, failed: true}},
+			phase: appsv1beta1.PhaseFailed, ready: metav1.ConditionFalse, reason: ReasonHostConflict,
+			quota: metav1.ConditionTrue, hasNsField: true,
+		},
+		{
+			name: "no gateway",
+			obs: observation{desiredReplicas: 1, deploymentCurrent: true,
+				route: routeState{status: metav1.ConditionFalse, reason: ReasonNoGateway, failed: true}},
+			phase: appsv1beta1.PhaseFailed, ready: metav1.ConditionFalse, reason: ReasonNoGateway,
 			quota: metav1.ConditionTrue, hasNsField: true,
 		},
 		{
@@ -60,6 +93,9 @@ func TestComputeStatus(t *testing.T) {
 
 	expiresAt := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	for _, tc := range cases {
+		if tc.obs.route.status == "" && tc.obs.namespaceConflict == "" {
+			tc.obs.route = pending
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			pe := testPreviewEnv()
 			pe.Generation = 3
@@ -79,6 +115,12 @@ func TestComputeStatus(t *testing.T) {
 			if (got.Namespace != "") != tc.hasNsField {
 				t.Errorf("namespace = %q", got.Namespace)
 			}
+			if (got.URL == "https://pr-1.preview.example.com") != tc.url {
+				t.Errorf("url = %q, want set: %v", got.URL, tc.url)
+			}
+			if rc := meta.FindStatusCondition(got.Conditions, appsv1beta1.ConditionRouteConfigured); rc == nil {
+				t.Error("RouteConfigured is missing")
+			}
 			if got.ObservedGeneration != 3 || !got.ExpiresAt.Equal(&expiresAt) {
 				t.Errorf("observedGeneration = %d, expiresAt = %v", got.ObservedGeneration, got.ExpiresAt)
 			}
@@ -89,7 +131,7 @@ func TestComputeStatus(t *testing.T) {
 func TestComputeStatusKeepsTransitionTime(t *testing.T) {
 	pe := testPreviewEnv()
 	expiresAt := metav1.Now()
-	obs := observation{desiredReplicas: 1, availableReplicas: 1, deploymentCurrent: true}
+	obs := observation{desiredReplicas: 1, availableReplicas: 1, deploymentCurrent: true, route: accepted}
 
 	pe.Status = computeStatus(pe, obs, expiresAt)
 	first := meta.FindStatusCondition(pe.Status.Conditions, appsv1beta1.ConditionReady).LastTransitionTime

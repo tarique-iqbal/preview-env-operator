@@ -31,6 +31,8 @@ type observation struct {
 	availableReplicas int32
 	// deploymentCurrent is true when the Deployment controller has seen the latest spec.
 	deploymentCurrent bool
+	// route is the outcome of the routing step.
+	route routeState
 }
 
 // computeStatus returns pe's new status. It starts from a copy of the current status,
@@ -53,28 +55,49 @@ func computeStatus(pe *appsv1beta1.PreviewEnv, obs observation, expiresAt metav1
 	if obs.namespaceConflict != "" {
 		status.Phase = appsv1beta1.PhaseFailed
 		status.Namespace = ""
+		status.URL = ""
 		set(appsv1beta1.ConditionReady, metav1.ConditionFalse, ReasonNamespaceConflict, obs.namespaceConflict)
 		set(appsv1beta1.ConditionQuotaApplied, metav1.ConditionFalse, ReasonNamespaceConflict, obs.namespaceConflict)
+		set(appsv1beta1.ConditionRouteConfigured, metav1.ConditionFalse, ReasonNamespaceConflict, obs.namespaceConflict)
 		return status
 	}
 
 	status.Namespace = NamespaceName(pe)
 	set(appsv1beta1.ConditionQuotaApplied, metav1.ConditionTrue, ReasonApplied, "ResourceQuota "+quotaName+" is applied")
 
+	route := obs.route
+	if route.status == "" {
+		route = routeState{status: metav1.ConditionUnknown, reason: ReasonRoutePending, message: "Routing not evaluated yet"}
+	}
+	set(appsv1beta1.ConditionRouteConfigured, route.status, route.reason, route.message)
+	routed := route.status == metav1.ConditionTrue
+	status.URL = ""
+	if routed {
+		// TLS ends at the shared Gateway, so previews are always served over https.
+		status.URL = "https://" + pe.Spec.Routing.Host
+	}
+
 	replicas := fmt.Sprintf("%d of %d replicas available", obs.availableReplicas, obs.desiredReplicas)
 	switch {
 	case obs.expired:
 		status.Phase = appsv1beta1.PhaseExpired
 		set(appsv1beta1.ConditionReady, metav1.ConditionFalse, ReasonExpired, "TTL ran out; the preview was scaled to zero")
+	case route.failed:
+		status.Phase = appsv1beta1.PhaseFailed
+		set(appsv1beta1.ConditionReady, metav1.ConditionFalse, route.readyReason(), route.message)
 	case obs.desiredReplicas == 0:
 		status.Phase = appsv1beta1.PhasePending
 		set(appsv1beta1.ConditionReady, metav1.ConditionFalse, ReasonScaledToZero, "spec.replicas is 0")
-	case obs.deploymentCurrent && obs.availableReplicas >= 1:
+	case obs.deploymentCurrent && obs.availableReplicas >= 1 && routed:
 		status.Phase = appsv1beta1.PhaseReady
-		set(appsv1beta1.ConditionReady, metav1.ConditionTrue, ReasonAvailable, replicas)
+		set(appsv1beta1.ConditionReady, metav1.ConditionTrue, ReasonAvailable, replicas+"; "+route.message)
 	default:
 		status.Phase = appsv1beta1.PhaseProvisioning
-		set(appsv1beta1.ConditionReady, metav1.ConditionFalse, ReasonProgressing, replicas)
+		msg := replicas
+		if !routed {
+			msg += "; " + route.message
+		}
+		set(appsv1beta1.ConditionReady, metav1.ConditionFalse, ReasonProgressing, msg)
 	}
 	return status
 }
