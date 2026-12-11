@@ -23,6 +23,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
+	appsv1alpha1 "github.com/tarique-iqbal/preview-env-operator/api/v1alpha1"
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
 	// +kubebuilder:scaffold:imports
 )
@@ -51,6 +52,10 @@ var _ = BeforeSuite(func() {
 
 	var err error
 	err = appsv1beta1.AddToScheme(scheme.Scheme)
+	Expect(err).NotTo(HaveOccurred())
+	// With both versions in the scheme, envtest points the CRD's conversion at this
+	// suite's webhook server, and the manager serves /convert.
+	err = appsv1alpha1.AddToScheme(scheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
 
 	// +kubebuilder:scaffold:scheme
