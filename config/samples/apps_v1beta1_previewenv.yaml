@@ -6,4 +6,17 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: previewenv-sample
 spec:
-  # TODO(user): Add fields here
+  source:
+    prNumber: 1234
+    branch: feature/login
+  image: ghcr.io/example/app:sha-abc123
+  replicas: 1
+  port: 8080
+  expiration:
+    ttlSeconds: 86400 # 1 day
+    action: Delete
+  routing:
+    host: pr-1234.preview.example.com
+  env:
+    - name: FEATURE_LOGIN
+      value: "on"
