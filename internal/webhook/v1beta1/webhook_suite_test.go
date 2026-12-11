@@ -25,11 +25,19 @@ import (
 
 	appsv1alpha1 "github.com/tarique-iqbal/preview-env-operator/api/v1alpha1"
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
+	"github.com/tarique-iqbal/preview-env-operator/internal/index"
 	// +kubebuilder:scaffold:imports
 )
 
 // These tests use Ginkgo (BDD-style Go testing framework). Refer to
 // http://onsi.github.io/ginkgo/ to learn more about Ginkgo.
+
+// testConfig is the webhook configuration the envtest specs run against.
+var testConfig = Config{
+	DefaultGateway:         &appsv1beta1.GatewayReference{Namespace: "gateway-system", Name: "preview"},
+	AllowedImageRegistries: []string{"ghcr.io/example/"},
+	AllowedHostSuffixes:    []string{"preview.example.com"},
+}
 
 var (
 	ctx       context.Context
@@ -98,7 +106,10 @@ var _ = BeforeSuite(func() {
 	})
 	Expect(err).NotTo(HaveOccurred())
 
-	err = SetupPreviewEnvWebhookWithManager(mgr)
+	err = index.Setup(ctx, mgr)
+	Expect(err).NotTo(HaveOccurred())
+
+	err = SetupPreviewEnvWebhookWithManager(mgr, testConfig)
 	Expect(err).NotTo(HaveOccurred())
 
 	// +kubebuilder:scaffold:webhook

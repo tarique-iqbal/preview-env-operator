@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
@@ -22,6 +23,7 @@ import (
 	appsv1alpha1 "github.com/tarique-iqbal/preview-env-operator/api/v1alpha1"
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
 	"github.com/tarique-iqbal/preview-env-operator/internal/controller"
+	"github.com/tarique-iqbal/preview-env-operator/internal/index"
 	webhookv1beta1 "github.com/tarique-iqbal/preview-env-operator/internal/webhook/v1beta1"
 	// +kubebuilder:scaffold:imports
 )
@@ -45,6 +47,7 @@ func main() {
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
 	var webhookPort int
+	var defaultGateway, allowedImageRegistries, allowedHostSuffixes string
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
@@ -63,6 +66,13 @@ func main() {
 	flag.StringVar(&webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
 	flag.IntVar(&webhookPort, "webhook-port", 9443, "Port the webhook server listens on. "+
 		"Defaults to 9443. Set -1 to disable the webhook server.")
+	flag.StringVar(&defaultGateway, "default-gateway", "",
+		"Gateway written into PreviewEnvs that don't set spec.routing.gatewayRef, as <namespace>/<name>.")
+	flag.StringVar(&allowedImageRegistries, "allowed-image-registries", "",
+		"Comma-separated image prefixes, each ending in \"/\", that PreviewEnv images must start with. "+
+			"Empty allows all.")
+	flag.StringVar(&allowedHostSuffixes, "allowed-host-suffixes", "",
+		"Comma-separated domains; a PreviewEnv host must be a subdomain of one of them. Empty allows all.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
@@ -169,6 +179,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := index.Setup(context.Background(), mgr); err != nil {
+		setupLog.Error(err, "Failed to set up field indexes")
+		os.Exit(1)
+	}
+
 	if err := (&controller.PreviewEnvReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
@@ -178,7 +193,17 @@ func main() {
 	}
 	// nolint:goconst
 	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
-		if err := webhookv1beta1.SetupPreviewEnvWebhookWithManager(mgr); err != nil {
+		gateway, err := webhookv1beta1.ParseGatewayRef(defaultGateway)
+		if err != nil {
+			setupLog.Error(err, "Invalid --default-gateway")
+			os.Exit(1)
+		}
+		webhookConfig := webhookv1beta1.Config{
+			DefaultGateway:         gateway,
+			AllowedImageRegistries: webhookv1beta1.SplitList(allowedImageRegistries),
+			AllowedHostSuffixes:    webhookv1beta1.SplitList(allowedHostSuffixes),
+		}
+		if err := webhookv1beta1.SetupPreviewEnvWebhookWithManager(mgr, webhookConfig); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "PreviewEnv")
 			os.Exit(1)
 		}

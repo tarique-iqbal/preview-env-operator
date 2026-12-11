@@ -39,7 +39,7 @@ var _ = Describe("PreviewEnv conversion webhook", func() {
 				Port:       9090,
 				Expiration: appsv1beta1.Expiration{TTLSeconds: 7200, Action: appsv1beta1.ExpiryActionScaleToZero},
 				Routing: appsv1beta1.Routing{
-					Host:       "pr-1234.preview.example.com",
+					Host:       key.Name + ".preview.example.com",
 					GatewayRef: &appsv1beta1.GatewayReference{Name: "preview", Namespace: "gateway-system"},
 				},
 				Env: []appsv1beta1.EnvVar{{Name: "B", Value: "2"}, {Name: "A", Value: "1"}},
@@ -53,7 +53,7 @@ var _ = Describe("PreviewEnv conversion webhook", func() {
 			Spec: appsv1alpha1.PreviewEnvSpec{
 				PRNumber:    42,
 				Image:       "ghcr.io/example/app:sha-abc123",
-				IngressHost: "pr-42.preview.example.com",
+				IngressHost: key.Name + ".preview.example.com",
 				EnvVars:     map[string]string{"FEATURE_X": "on"},
 				ConfigMaps:  []string{"app-config"},
 			},
@@ -70,7 +70,7 @@ var _ = Describe("PreviewEnv conversion webhook", func() {
 		Expect(k8sClient.Get(ctx, key, spoke)).To(Succeed())
 		Expect(spoke.Spec.PRNumber).To(Equal(int32(1234)))
 		Expect(spoke.Spec.Branch).To(Equal("feature/login"))
-		Expect(spoke.Spec.IngressHost).To(Equal("pr-1234.preview.example.com"))
+		Expect(spoke.Spec.IngressHost).To(Equal(key.Name + ".preview.example.com"))
 		Expect(spoke.Spec.TTLSeconds).To(Equal(int32(7200)))
 		Expect(spoke.Spec.EnvVars).To(Equal(map[string]string{"A": "1", "B": "2"}))
 		Expect(spoke.Annotations).To(HaveKey(appsv1alpha1.ConversionDataAnnotation))
@@ -106,7 +106,7 @@ var _ = Describe("PreviewEnv conversion webhook", func() {
 		got := &appsv1beta1.PreviewEnv{}
 		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
 		Expect(got.Spec.Source.PRNumber).To(Equal(int32(42)))
-		Expect(got.Spec.Routing.Host).To(Equal("pr-42.preview.example.com"))
+		Expect(got.Spec.Routing.Host).To(Equal(key.Name + ".preview.example.com"))
 		Expect(*got.Spec.Replicas).To(Equal(int32(1)))
 		Expect(got.Spec.Port).To(Equal(int32(8080)))
 		Expect(got.Spec.Expiration.TTLSeconds).To(Equal(int32(259200)))
