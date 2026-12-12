@@ -58,7 +58,7 @@ func newHarness() *harness {
 			Recorder:       rec,
 			Clock:          clk,
 			CleanupTimeout: DefaultCleanupTimeout,
-			HostReader:     hostCache,
+			CacheReader:    hostCache,
 		},
 		clock:    clk,
 		recorder: rec,
@@ -208,6 +208,14 @@ func histogramCount() uint64 {
 	m := &dto.Metric{}
 	Expect(metrics.TimeToReady.Write(m)).To(Succeed())
 	return m.GetHistogram().GetSampleCount()
+}
+
+// newTeamNamespace creates an empty namespace for PreviewEnvs, for specs that count
+// previews per namespace.
+func newTeamNamespace() string {
+	team := fmt.Sprintf("team-%d", peCounter.Add(1))
+	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: team}})).To(Succeed())
+	return team
 }
 
 func condition(pe *appsv1beta1.PreviewEnv, t string) *metav1.Condition {
@@ -496,8 +504,7 @@ var _ = Describe("PreviewEnv Controller", func() {
 	})
 
 	It("gives a contested host to the oldest PreviewEnv, and hands it over when that one goes", func() {
-		team := fmt.Sprintf("team-%d", peCounter.Add(1))
-		Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: team}})).To(Succeed())
+		team := newTeamNamespace()
 		host := fmt.Sprintf("shared-%d.preview.example.com", peCounter.Add(1))
 
 		older := h
@@ -557,6 +564,82 @@ var _ = Describe("PreviewEnv Controller", func() {
 
 		older.reconcile()
 		Expect(older.route().Spec.Hostnames).To(ConsistOf(gatewayv1.Hostname(host)))
+	})
+
+	It("holds previews above the per-namespace cap in Pending, oldest first", func() {
+		team := newTeamNamespace()
+		inTeam := func(pe *appsv1beta1.PreviewEnv) { pe.Namespace = team }
+		first, second, third := h, newHarness(), newHarness()
+		for _, p := range []*harness{first, second, third} {
+			p.r.MaxPreviewsPerNamespace = 2
+			p.create(inTeam)
+			// creationTimestamp has one-second precision: make the order unambiguous.
+			time.Sleep(1100 * time.Millisecond)
+		}
+		for _, p := range []*harness{first, second} {
+			waitForHostCache(p.key)
+			p.reconcile()
+			waitForHostCache(p.key)
+		}
+		waitForHostCache(third.key)
+
+		res := third.reconcile()
+		pe := third.get()
+		Expect(pe.Status.Phase).To(Equal(appsv1beta1.PhasePending))
+		Expect(pe.Status.Namespace).To(BeEmpty())
+		ready := condition(pe, appsv1beta1.ConditionReady)
+		Expect(ready.Reason).To(Equal(ReasonLimitReached))
+		Expect(ready.Message).To(ContainSubstring("2 of 2 previews active in namespace " + team))
+		Expect(res.RequeueAfter).To(Equal(limitRetryInterval))
+		third.expectEvent(ReasonLimitReached)
+		Expect(apierrors.IsNotFound(
+			k8sClient.Get(ctx, types.NamespacedName{Name: third.namespace()}, &corev1.Namespace{}))).To(BeTrue())
+
+		By("leaving running previews alone when the cap is lowered")
+		first.r.MaxPreviewsPerNamespace = 1
+		first.reconcile()
+		Expect(first.get().Status.Namespace).NotTo(BeEmpty())
+		Expect(condition(first.get(), appsv1beta1.ConditionReady).Reason).NotTo(Equal(ReasonLimitReached))
+
+		By("admitting the waiting preview once a running one is being deleted")
+		Expect(k8sClient.Delete(ctx, first.get())).To(Succeed())
+		waitForHostCache(first.key)
+		waitForHostCache(third.key)
+		third.reconcile()
+		pe = third.get()
+		Expect(pe.Status.Namespace).To(Equal(third.namespace()))
+		Expect(condition(pe, appsv1beta1.ConditionReady).Reason).To(Equal(ReasonProgressing))
+		third.deployment()
+	})
+
+	It("holds previews above the cluster-wide cap in Pending", func() {
+		team := newTeamNamespace()
+		running := h
+		running.create(func(pe *appsv1beta1.PreviewEnv) { pe.Namespace = team })
+		running.reconcile()
+		waitForHostCache(running.key)
+
+		// Other specs leave previews behind: cap at what is active now.
+		var all appsv1beta1.PreviewEnvList
+		Expect(hostCache.List(ctx, &all)).To(Succeed())
+		active := 0
+		for i := range all.Items {
+			if isActive(&all.Items[i]) {
+				active++
+			}
+		}
+		waiting := newHarness()
+		waiting.r.MaxPreviews = active
+		waiting.create(func(pe *appsv1beta1.PreviewEnv) { pe.Namespace = team })
+		waitForHostCache(waiting.key)
+		waiting.reconcile()
+		Expect(condition(waiting.get(), appsv1beta1.ConditionReady).Message).
+			To(ContainSubstring(fmt.Sprintf("%d of %d previews active in the cluster", active, active)))
+
+		Expect(k8sClient.Delete(ctx, running.get())).To(Succeed())
+		waitForHostCache(running.key)
+		waiting.reconcile()
+		Expect(waiting.get().Status.Namespace).To(Equal(waiting.namespace()))
 	})
 
 	It("registers its watches with a manager", func() {

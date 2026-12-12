@@ -33,6 +33,8 @@ type observation struct {
 	deploymentCurrent bool
 	// route is the outcome of the routing step.
 	route routeState
+	// limitReached is non-empty when the preview waits for a free slot under a cap.
+	limitReached string
 }
 
 // computeStatus returns pe's new status. It starts from a copy of the current status,
@@ -50,6 +52,16 @@ func computeStatus(pe *appsv1beta1.PreviewEnv, obs observation, expiresAt metav1
 			Message:            msg,
 			ObservedGeneration: pe.Generation,
 		})
+	}
+
+	if obs.limitReached != "" {
+		status.Phase = appsv1beta1.PhasePending
+		status.Namespace = ""
+		status.URL = ""
+		set(appsv1beta1.ConditionReady, metav1.ConditionFalse, ReasonLimitReached, obs.limitReached)
+		set(appsv1beta1.ConditionQuotaApplied, metav1.ConditionFalse, ReasonLimitReached, obs.limitReached)
+		set(appsv1beta1.ConditionRouteConfigured, metav1.ConditionFalse, ReasonLimitReached, obs.limitReached)
+		return status
 	}
 
 	if obs.namespaceConflict != "" {

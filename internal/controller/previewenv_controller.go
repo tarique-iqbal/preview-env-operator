@@ -53,9 +53,13 @@ type PreviewEnvReconciler struct {
 	Clock clock.PassiveClock
 	// CleanupTimeout bounds how long deletion waits for the preview namespace.
 	CleanupTimeout time.Duration
-	// HostReader lists PreviewEnvs by host. It must be backed by a cache that has the
-	// internal/index field index, such as the manager's cache.
-	HostReader client.Reader
+	// CacheReader lists PreviewEnvs by host and for the preview caps. It must be backed by
+	// a cache that has the internal/index field index, such as the manager's cache.
+	CacheReader client.Reader
+	// MaxPreviews caps active previews in the cluster; 0 means no limit.
+	MaxPreviews int
+	// MaxPreviewsPerNamespace caps active previews per PreviewEnv namespace; 0 means no limit.
+	MaxPreviewsPerNamespace int
 }
 
 // +kubebuilder:rbac:groups=apps.portfolio.dev,resources=previewenvs,verbs=get;list;watch;create;update;patch;delete
@@ -106,6 +110,22 @@ func (r *PreviewEnvReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	obs := observation{expired: expired}
+	// A preview over the cap creates nothing until a slot frees up.
+	limit, err := r.checkLimits(ctx, pe)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if limit != "" {
+		obs.limitReached = limit
+		if err := r.updateStatus(ctx, pe, obs, expiresAt); err != nil {
+			return ctrl.Result{}, err
+		}
+		if expired {
+			return ctrl.Result{RequeueAfter: limitRetryInterval}, nil
+		}
+		return ctrl.Result{RequeueAfter: min(limitRetryInterval, remaining)}, nil
+	}
+
 	conflict, terminating, err := r.ensureNamespace(ctx, pe)
 	switch {
 	case err != nil:
@@ -231,6 +251,11 @@ func (r *PreviewEnvReconciler) updateStatus(ctx context.Context, pe *appsv1beta1
 		r.Recorder.Eventf(pe, nil, corev1.EventTypeNormal, "ScaledToZero", "Expire",
 			"TTL ran out; scaled the preview to zero")
 		metrics.Expirations.WithLabelValues(string(appsv1beta1.ExpiryActionScaleToZero)).Inc()
+	case appsv1beta1.PhasePending:
+		ready := meta.FindStatusCondition(status.Conditions, appsv1beta1.ConditionReady)
+		if ready.Reason == ReasonLimitReached {
+			r.Recorder.Eventf(pe, nil, corev1.EventTypeNormal, ReasonLimitReached, "Reconcile", "%s", ready.Message)
+		}
 	case appsv1beta1.PhaseFailed:
 		ready := meta.FindStatusCondition(status.Conditions, appsv1beta1.ConditionReady)
 		r.Recorder.Eventf(pe, nil, corev1.EventTypeWarning, ready.Reason, "Reconcile", "%s", ready.Message)
@@ -250,7 +275,7 @@ func (r *PreviewEnvReconciler) reconcileRoute(ctx context.Context, pe *appsv1bet
 			message: "spec.routing.gatewayRef is not set and the operator has no default Gateway"}, r.deleteRoute(ctx, pe)
 	}
 
-	conflict, err := hostConflict(ctx, r.hostReader(), pe)
+	conflict, err := hostConflict(ctx, r.cacheReader(), pe)
 	if err != nil {
 		return routeState{}, err
 	}
@@ -284,11 +309,11 @@ func (r *PreviewEnvReconciler) deleteRoute(ctx context.Context, pe *appsv1beta1.
 	return nil
 }
 
-func (r *PreviewEnvReconciler) hostReader() client.Reader {
-	if r.HostReader == nil {
+func (r *PreviewEnvReconciler) cacheReader() client.Reader {
+	if r.CacheReader == nil {
 		return r.Client
 	}
-	return r.HostReader
+	return r.CacheReader
 }
 
 func (r *PreviewEnvReconciler) clock() clock.PassiveClock {
@@ -314,7 +339,8 @@ func (r *PreviewEnvReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.ResourceQuota{}, toOwner, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&networkingv1.NetworkPolicy{}, toOwner, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&gatewayv1.HTTPRoute{}, toOwner, builder.WithPredicates(routeChanged)).
-		Watches(&appsv1beta1.PreviewEnv{}, hostPeers(r.hostReader())).
+		Watches(&appsv1beta1.PreviewEnv{}, hostPeers(r.cacheReader())).
+		Watches(&appsv1beta1.PreviewEnv{}, limitWaiters(r.cacheReader())).
 		Named("previewenv").
 		Complete(r)
 }

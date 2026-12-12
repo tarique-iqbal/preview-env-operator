@@ -89,6 +89,12 @@ func TestComputeStatus(t *testing.T) {
 			phase: appsv1beta1.PhaseFailed, ready: metav1.ConditionFalse, reason: ReasonNamespaceConflict,
 			quota: metav1.ConditionFalse,
 		},
+		{
+			name:  "waiting for a slot",
+			obs:   observation{limitReached: "2 of 2 previews active in the cluster"},
+			phase: appsv1beta1.PhasePending, ready: metav1.ConditionFalse, reason: ReasonLimitReached,
+			quota: metav1.ConditionFalse,
+		},
 	}
 
 	expiresAt := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))

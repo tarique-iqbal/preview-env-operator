@@ -55,6 +55,7 @@ func main() {
 	var webhookPort int
 	var defaultGateway, allowedImageRegistries, allowedHostSuffixes string
 	var cleanupTimeout time.Duration
+	var maxPreviews, maxPreviewsPerNamespace int
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
@@ -82,6 +83,10 @@ func main() {
 		"Comma-separated domains; a PreviewEnv host must be a subdomain of one of them. Empty allows all.")
 	flag.DurationVar(&cleanupTimeout, "cleanup-timeout", controller.DefaultCleanupTimeout,
 		"How long deleting a PreviewEnv waits for its namespace to disappear before it removes the finalizer anyway.")
+	flag.IntVar(&maxPreviews, "max-previews", 0,
+		"Most active previews in the cluster; more wait in phase Pending. 0 means no limit.")
+	flag.IntVar(&maxPreviewsPerNamespace, "max-previews-per-namespace", 0,
+		"Most active previews per PreviewEnv namespace; more wait in phase Pending. 0 means no limit.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
@@ -95,6 +100,11 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	if maxPreviews < 0 || maxPreviewsPerNamespace < 0 {
+		setupLog.Error(nil, "--max-previews and --max-previews-per-namespace must not be negative")
+		os.Exit(1)
+	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -203,11 +213,13 @@ func main() {
 	}
 
 	if err := (&controller.PreviewEnvReconciler{
-		Client:         mgr.GetClient(),
-		Scheme:         mgr.GetScheme(),
-		Recorder:       mgr.GetEventRecorder("previewenv-controller"),
-		CleanupTimeout: cleanupTimeout,
-		HostReader:     mgr.GetCache(),
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		Recorder:                mgr.GetEventRecorder("previewenv-controller"),
+		CleanupTimeout:          cleanupTimeout,
+		CacheReader:             mgr.GetCache(),
+		MaxPreviews:             maxPreviews,
+		MaxPreviewsPerNamespace: maxPreviewsPerNamespace,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "previewenv")
 		os.Exit(1)
