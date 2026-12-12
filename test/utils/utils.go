@@ -4,11 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2" // nolint:revive,staticcheck
+	"sigs.k8s.io/yaml"
 )
 
 const (
@@ -19,6 +24,12 @@ const (
 	gatewayAPIVersion  = "v1.6.3"
 	gatewayAPIURLTmpl  = "https://github.com/kubernetes-sigs/gateway-api/releases/download/%s/standard-install.yaml"
 	gatewayAPIRouteCRD = "httproutes.gateway.networking.k8s.io"
+
+	// envoyGatewayVersion is built against Gateway API v1.6.x, like the operator.
+	envoyGatewayVersion = "v1.10.1"
+	envoyGatewayURLTmpl = "https://github.com/envoyproxy/gateway/releases/download/%s/install.yaml"
+	// EnvoyGatewayNamespace is where Envoy Gateway runs its controller and its proxies.
+	EnvoyGatewayNamespace = "envoy-gateway-system"
 
 	defaultKindBinary  = "kind"
 	defaultKindCluster = "kind"
@@ -118,6 +129,94 @@ func IsGatewayAPICRDsInstalled() bool {
 	cmd := exec.Command("kubectl", "get", "crd", gatewayAPIRouteCRD)
 	_, err := Run(cmd)
 	return err == nil
+}
+
+// InstallEnvoyGateway installs the Envoy Gateway controller, which serves the e2e
+// Gateway. Its install manifest also bundles experimental-channel Gateway API CRDs; they
+// are left out, so the standard-channel CRDs from InstallGatewayAPICRDs stay in place,
+// as the operator's README tells users to install them.
+func InstallEnvoyGateway() error {
+	manifest, err := envoyGatewayManifest()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command("kubectl", "apply", "--server-side", "-f", manifest)
+	if _, err := Run(cmd); err != nil {
+		return err
+	}
+	cmd = exec.Command("kubectl", "wait", "deployment/envoy-gateway",
+		"--for", "condition=Available", "--namespace", EnvoyGatewayNamespace, "--timeout", "5m")
+	_, err = Run(cmd)
+	return err
+}
+
+// UninstallEnvoyGateway removes what InstallEnvoyGateway installed.
+func UninstallEnvoyGateway() {
+	manifest, err := envoyGatewayManifest()
+	if err != nil {
+		warnError(err)
+		return
+	}
+	cmd := exec.Command("kubectl", "delete", "--ignore-not-found", "-f", manifest)
+	if _, err := Run(cmd); err != nil {
+		warnError(err)
+	}
+}
+
+// IsEnvoyGatewayInstalled reports whether the Envoy Gateway controller is deployed.
+func IsEnvoyGatewayInstalled() bool {
+	cmd := exec.Command("kubectl", "get", "deployment", "envoy-gateway", "-n", EnvoyGatewayNamespace)
+	_, err := Run(cmd)
+	return err == nil
+}
+
+// envoyGatewayManifest downloads the Envoy Gateway install manifest once and writes a
+// copy without the Gateway API CRDs and their safe-upgrades policy.
+func envoyGatewayManifest() (string, error) {
+	path := filepath.Join(os.TempDir(), "envoy-gateway-"+envoyGatewayVersion+".yaml")
+	if _, err := os.Stat(path); err == nil {
+		return path, nil
+	}
+
+	client := &http.Client{Timeout: 2 * time.Minute}
+	resp, err := client.Get(fmt.Sprintf(envoyGatewayURLTmpl, envoyGatewayVersion))
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("downloading Envoy Gateway %s: %s", envoyGatewayVersion, resp.Status)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+
+	var kept []string
+	for doc := range strings.SplitSeq(string(raw), "\n---\n") {
+		var meta struct {
+			Kind     string `json:"kind"`
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+		}
+		if err := yaml.Unmarshal([]byte(doc), &meta); err != nil {
+			return "", fmt.Errorf("parsing Envoy Gateway manifest: %w", err)
+		}
+		if meta.Kind == "" {
+			continue
+		}
+		gatewayAPI := strings.HasSuffix(meta.Metadata.Name, ".gateway.networking.k8s.io")
+		if gatewayAPI && (meta.Kind == "CustomResourceDefinition" ||
+			strings.HasPrefix(meta.Kind, "ValidatingAdmissionPolicy")) {
+			continue
+		}
+		kept = append(kept, doc)
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(kept, "\n---\n")), 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // IsCertManagerCRDsInstalled checks if any Cert Manager CRDs are installed

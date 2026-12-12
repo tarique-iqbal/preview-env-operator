@@ -22,6 +22,8 @@ var (
 	shouldCleanupCertManager = false
 	// shouldCleanupGatewayAPI tracks whether the Gateway API CRDs were installed by this suite.
 	shouldCleanupGatewayAPI = false
+	// shouldCleanupEnvoyGateway tracks whether Envoy Gateway was installed by this suite.
+	shouldCleanupEnvoyGateway = false
 )
 
 // TestE2E runs the e2e test suite to validate the solution in an isolated environment.
@@ -31,6 +33,7 @@ var (
 // By default, kuberc is disabled to ensure consistent test behavior across different environments.
 // To skip CertManager installation, set: CERT_MANAGER_INSTALL_SKIP=true
 // To skip the Gateway API CRD installation, set: GATEWAY_API_INSTALL_SKIP=true
+// To skip the Envoy Gateway installation, set: ENVOY_GATEWAY_INSTALL_SKIP=true
 func TestE2E(t *testing.T) {
 	RegisterFailHandler(Fail)
 	_, _ = fmt.Fprintf(GinkgoWriter, "Starting preview-env-operator e2e test suite\n")
@@ -52,9 +55,11 @@ var _ = BeforeSuite(func() {
 	configureKubectlKubeRC()
 	setupCertManager()
 	setupGatewayAPI()
+	setupEnvoyGateway()
 })
 
 var _ = AfterSuite(func() {
+	teardownEnvoyGateway()
 	teardownGatewayAPI()
 	teardownCertManager()
 })
@@ -78,6 +83,37 @@ func setupGatewayAPI() {
 
 	By("installing the Gateway API CRDs")
 	Expect(utils.InstallGatewayAPICRDs()).To(Succeed(), "Failed to install the Gateway API CRDs")
+}
+
+// setupEnvoyGateway installs Envoy Gateway, the Gateway implementation that serves the
+// preview routes in the e2e specs.
+func setupEnvoyGateway() {
+	if os.Getenv("ENVOY_GATEWAY_INSTALL_SKIP") == "true" {
+		_, _ = fmt.Fprintf(GinkgoWriter, "Skipping Envoy Gateway installation (ENVOY_GATEWAY_INSTALL_SKIP=true)\n")
+		return
+	}
+
+	By("checking if Envoy Gateway is already installed")
+	if utils.IsEnvoyGatewayInstalled() {
+		_, _ = fmt.Fprintf(GinkgoWriter, "Envoy Gateway is already installed. Skipping installation.\n")
+		return
+	}
+
+	shouldCleanupEnvoyGateway = true
+
+	By("installing Envoy Gateway")
+	Expect(utils.InstallEnvoyGateway()).To(Succeed(), "Failed to install Envoy Gateway")
+}
+
+// teardownEnvoyGateway uninstalls Envoy Gateway if setupEnvoyGateway installed it.
+func teardownEnvoyGateway() {
+	if !shouldCleanupEnvoyGateway {
+		_, _ = fmt.Fprintf(GinkgoWriter, "Skipping Envoy Gateway cleanup (not installed by this suite)\n")
+		return
+	}
+
+	By("uninstalling Envoy Gateway")
+	utils.UninstallEnvoyGateway()
 }
 
 // teardownGatewayAPI removes the Gateway API CRDs if setupGatewayAPI installed them.

@@ -352,6 +352,9 @@ var _ = Describe("Manager", Ordered, func() {
 		//    strings.ToLower(<Kind>),
 		// ))
 	})
+
+	// Runs after the manager specs above, so the operator and its webhooks are ready.
+	Context("PreviewEnv", previewEnvSpecs)
 })
 
 // serviceAccountToken returns a token for the specified service account in the given namespace.
