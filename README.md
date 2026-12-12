@@ -133,6 +133,15 @@ predicates filter out changes that don't matter.
   conditions.
 - **Validation at admission.** CEL rules on the CRD schema reject invalid hostnames, bad TTLs and similar
   errors. Webhooks handle only the checks that CEL can't express.
+- **Caps on active previews** (`--max-previews`, `--max-previews-per-namespace`). A preview that would go over a
+  cap creates nothing and waits in `Pending` with reason `LimitReached`. Waiting previews are admitted oldest first
+  as soon as a slot frees up, and running previews are never torn down, not even when the cap is lowered. Every
+  provisioned preview counts, including `Failed` and `Expired` ones, because each holds a namespace. The count comes
+  from the operator's cache, so in a rare race the cap can briefly be exceeded by one: it is a fair-use limit, not
+  a hard guarantee.
+- **Retention of expired previews.** A preview that expired with `ScaleToZero` keeps its namespace for
+  `--expired-retention` (default 7 days) and is then deleted. Raising its TTL before then brings it back and moves
+  the deletion time.
 - **Versioned API.** `v1beta1` is the hub and storage version. `v1alpha1` is a spoke that converts through
   the conversion webhook and round-trips without loss.
 
@@ -270,10 +279,10 @@ admin provides:
 3. Point the operator at it with `--default-gateway=gateway-system/preview`, or set `spec.routing.gatewayRef` in
    each PreviewEnv.
 
-**The Gateway's proxies must run in the Gateway's namespace.** Each preview's NetworkPolicy admits traffic only
-from its own namespace and from the Gateway's namespace. Istio and Cilium run their proxies there by default. Envoy
-Gateway runs them in `envoy-gateway-system` unless it is configured for `GatewayNamespace` mode, so either use that
-mode or create the Gateway in `envoy-gateway-system`, as the end-to-end test does.
+**Where the Gateway's proxies run matters.** Each preview's NetworkPolicy admits traffic only from its own
+namespace and from the Gateway's namespace. Istio and Cilium run their proxies in the Gateway's namespace by
+default. Envoy Gateway runs them in `envoy-gateway-system`, so add that namespace with
+`--allowed-ingress-namespaces=envoy-gateway-system`, as the end-to-end test does.
 
 `RouteConfigured` reports what the Gateway answered:
 
@@ -285,6 +294,25 @@ mode or create the Gateway in `envoy-gateway-system`, as the end-to-end test doe
 | `HostConflict` | an older PreviewEnv holds the host (phase `Failed`) |
 | the Gateway's own reason, e.g. `NotAllowedByListeners` | the Gateway rejected the route (phase `Failed`) |
 
+## Configuration
+
+Operator policy is set by the cluster admin through manager flags, not in the PreviewEnv API. Add them to the
+manager's `args` in `config/manager/manager.yaml`.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--default-gateway` | none | Gateway written into PreviewEnvs that don't set `spec.routing.gatewayRef`, as `<namespace>/<name>` |
+| `--allowed-image-registries` | all | comma-separated image prefixes, each ending in `/`, that images must start with |
+| `--allowed-host-suffixes` | all | comma-separated domains that hosts must be subdomains of |
+| `--allowed-ingress-namespaces` | none | comma-separated namespaces whose pods may reach previews, besides the Gateway's namespace |
+| `--max-previews` | `0` (no limit) | active previews in the cluster |
+| `--max-previews-per-namespace` | `0` (no limit) | active previews per PreviewEnv namespace |
+| `--expired-retention` | `168h` | how long an `Expired` (ScaleToZero) preview is kept before it is deleted; `0` keeps it forever |
+| `--cleanup-timeout` | `10m` | how long deletion waits for the preview namespace before releasing the finalizer anyway |
+
+The rest are Kubebuilder's standard flags: metrics, health probes, leader election and webhook certificates. Run
+the manager with `--help` to list them.
+
 ## Observability
 
 The operator serves Prometheus metrics on its `/metrics` endpoint (HTTPS, with authentication). Besides
@@ -295,7 +323,7 @@ adds:
 |---|---|---|---|
 | `previewenv_previews` | gauge | `phase` | PreviewEnvs per phase, counted when scraped |
 | `previewenv_time_to_ready_seconds` | histogram | | from creation to the first `Ready` |
-| `previewenv_expirations_total` | counter | `action` | TTL expiries |
+| `previewenv_expirations_total` | counter | `action` (`Delete`, `ScaleToZero`, `RetentionEnded`) | TTL expiries, and deletions after the retention period |
 | `previewenv_cleanups_total` | counter | `result` (`Completed`, `TimedOut`) | finished cleanups |
 | `previewenv_conflicts_total` | counter | `reason` (`NamespaceConflict`, `HostConflict`) | conflicts |
 
