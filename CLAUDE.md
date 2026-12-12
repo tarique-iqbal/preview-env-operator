@@ -30,6 +30,10 @@ export KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.37 --bin-dir "$(pwd)/bin" -
 go test ./internal/controller/ -v -ginkgo.focus "PreviewEnv Controller"
 ```
 
+## Documentation
+
+`README.md` stays short: overview, example, quick start, links. The detailed, behavior-level documentation lives in `docs/` (api, architecture, lifecycle, routing, security, configuration, observability, development). When behavior, flags, status reasons, Events or metrics change, update the matching document in the same change. Docs describe the current state only.
+
 ## API versions and conversion
 
 - **v1beta1 is the hub and the storage version** (`+kubebuilder:storageversion`, `Hub()` in `api/v1beta1/previewenv_conversion.go`). **v1alpha1 is a spoke**: `ConvertTo`/`ConvertFrom` live in `api/v1alpha1/previewenv_conversion.go`. Any field added to either version needs conversion code, and the conversion must round-trip v1alpha1 objects without loss.
