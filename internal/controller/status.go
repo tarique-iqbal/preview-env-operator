@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -35,6 +36,8 @@ type observation struct {
 	route routeState
 	// limitReached is non-empty when the preview waits for a free slot under a cap.
 	limitReached string
+	// deleteAt is when an expired ScaleToZero preview will be deleted; nil keeps it.
+	deleteAt *time.Time
 }
 
 // computeStatus returns pe's new status. It starts from a copy of the current status,
@@ -93,7 +96,11 @@ func computeStatus(pe *appsv1beta1.PreviewEnv, obs observation, expiresAt metav1
 	switch {
 	case obs.expired:
 		status.Phase = appsv1beta1.PhaseExpired
-		set(appsv1beta1.ConditionReady, metav1.ConditionFalse, ReasonExpired, "TTL ran out; the preview was scaled to zero")
+		msg := "TTL ran out; the preview was scaled to zero"
+		if obs.deleteAt != nil {
+			msg += " and will be deleted at " + obs.deleteAt.UTC().Format(time.RFC3339)
+		}
+		set(appsv1beta1.ConditionReady, metav1.ConditionFalse, ReasonExpired, msg)
 	case route.failed:
 		status.Phase = appsv1beta1.PhaseFailed
 		set(appsv1beta1.ConditionReady, metav1.ConditionFalse, route.readyReason(), route.message)

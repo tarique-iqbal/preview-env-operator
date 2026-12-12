@@ -39,6 +39,10 @@ const (
 	DefaultCleanupTimeout = 10 * time.Minute
 
 	cleanupPollInterval = 5 * time.Second
+	// DefaultExpiredRetention is how long an Expired (ScaleToZero) preview is kept before
+	// it is deleted, unless --expired-retention says otherwise.
+	DefaultExpiredRetention = 7 * 24 * time.Hour
+
 	// conflictRetryInterval is how often a PreviewEnv with a namespace conflict looks
 	// again. A foreign namespace is not in the cache, so its removal triggers no event.
 	conflictRetryInterval = time.Minute
@@ -60,6 +64,9 @@ type PreviewEnvReconciler struct {
 	MaxPreviews int
 	// MaxPreviewsPerNamespace caps active previews per PreviewEnv namespace; 0 means no limit.
 	MaxPreviewsPerNamespace int
+	// ExpiredRetention is how long an Expired (ScaleToZero) preview is kept before it is
+	// deleted; 0 keeps it forever.
+	ExpiredRetention time.Duration
 }
 
 // +kubebuilder:rbac:groups=apps.portfolio.dev,resources=previewenvs,verbs=get;list;watch;create;update;patch;delete
@@ -110,6 +117,22 @@ func (r *PreviewEnvReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	obs := observation{expired: expired}
+	var deleteAt time.Time
+	if expired && r.ExpiredRetention > 0 {
+		deleteAt = expiresAt.Add(r.ExpiredRetention)
+		if !r.clock().Now().Before(deleteAt) {
+			log.Info("Deleting PreviewEnv after its retention period", "deleteAt", deleteAt)
+			r.Recorder.Eventf(pe, nil, corev1.EventTypeNormal, "RetentionEnded", "Delete",
+				"Expired preview kept for %s; deleting it", r.ExpiredRetention)
+			if err := r.Delete(ctx, pe); err != nil {
+				return ctrl.Result{}, client.IgnoreNotFound(err)
+			}
+			metrics.Expirations.WithLabelValues("RetentionEnded").Inc()
+			return ctrl.Result{}, nil
+		}
+		obs.deleteAt = &deleteAt
+	}
+
 	// A preview over the cap creates nothing until a slot frees up.
 	limit, err := r.checkLimits(ctx, pe)
 	if err != nil {
@@ -152,8 +175,11 @@ func (r *PreviewEnvReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	if expired {
-		// Expired with ScaleToZero: nothing happens until the spec changes.
-		return ctrl.Result{}, nil
+		// Expired with ScaleToZero: wake up when the retention period ends, or never.
+		if deleteAt.IsZero() {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{RequeueAfter: deleteAt.Sub(r.clock().Now())}, nil
 	}
 	return ctrl.Result{RequeueAfter: remaining}, nil
 }

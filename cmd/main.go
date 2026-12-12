@@ -54,7 +54,7 @@ func main() {
 	var webhookCertPath, webhookCertName, webhookCertKey string
 	var webhookPort int
 	var defaultGateway, allowedImageRegistries, allowedHostSuffixes string
-	var cleanupTimeout time.Duration
+	var cleanupTimeout, expiredRetention time.Duration
 	var maxPreviews, maxPreviewsPerNamespace int
 	var enableLeaderElection bool
 	var probeAddr string
@@ -87,6 +87,8 @@ func main() {
 		"Most active previews in the cluster; more wait in phase Pending. 0 means no limit.")
 	flag.IntVar(&maxPreviewsPerNamespace, "max-previews-per-namespace", 0,
 		"Most active previews per PreviewEnv namespace; more wait in phase Pending. 0 means no limit.")
+	flag.DurationVar(&expiredRetention, "expired-retention", controller.DefaultExpiredRetention,
+		"How long a preview that expired with action ScaleToZero is kept before it is deleted. 0 keeps it forever.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
@@ -101,8 +103,8 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
-	if maxPreviews < 0 || maxPreviewsPerNamespace < 0 {
-		setupLog.Error(nil, "--max-previews and --max-previews-per-namespace must not be negative")
+	if maxPreviews < 0 || maxPreviewsPerNamespace < 0 || expiredRetention < 0 {
+		setupLog.Error(nil, "--max-previews, --max-previews-per-namespace and --expired-retention must not be negative")
 		os.Exit(1)
 	}
 
@@ -220,6 +222,7 @@ func main() {
 		CacheReader:             mgr.GetCache(),
 		MaxPreviews:             maxPreviews,
 		MaxPreviewsPerNamespace: maxPreviewsPerNamespace,
+		ExpiredRetention:        expiredRetention,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "previewenv")
 		os.Exit(1)

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -131,6 +132,17 @@ func TestComputeStatus(t *testing.T) {
 				t.Errorf("observedGeneration = %d, expiresAt = %v", got.ObservedGeneration, got.ExpiresAt)
 			}
 		})
+	}
+}
+
+func TestComputeStatusDeleteAt(t *testing.T) {
+	expiresAt := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	deleteAt := expiresAt.Add(7 * 24 * time.Hour)
+	obs := observation{expired: true, deploymentCurrent: true, route: pending, deleteAt: &deleteAt}
+	ready := meta.FindStatusCondition(computeStatus(testPreviewEnv(), obs, expiresAt).Conditions,
+		appsv1beta1.ConditionReady)
+	if !strings.Contains(ready.Message, "will be deleted at 2026-01-08T00:00:00Z") {
+		t.Errorf("Ready message = %q, want the deletion time", ready.Message)
 	}
 }
 

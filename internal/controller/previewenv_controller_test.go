@@ -642,6 +642,47 @@ var _ = Describe("PreviewEnv Controller", func() {
 		Expect(waiting.get().Status.Namespace).To(Equal(waiting.namespace()))
 	})
 
+	It("deletes an expired ScaleToZero preview when its retention period ends", func() {
+		h.r.ExpiredRetention = time.Hour
+		h.create(func(pe *appsv1beta1.PreviewEnv) {
+			pe.Spec.Expiration.Action = appsv1beta1.ExpiryActionScaleToZero
+		})
+		h.reconcile()
+
+		h.clock.Step(testTTL*time.Second + time.Minute)
+		res := h.reconcile()
+		pe := h.get()
+		Expect(pe.Status.Phase).To(Equal(appsv1beta1.PhaseExpired))
+		Expect(condition(pe, appsv1beta1.ConditionReady).Message).To(ContainSubstring("will be deleted at"))
+		Expect(res.RequeueAfter).To(BeNumerically("~", time.Hour-time.Minute, 5*time.Second))
+
+		retentionEnded := counter(metrics.Expirations, "RetentionEnded")
+		h.clock.Step(time.Hour)
+		h.reconcile()
+		Expect(h.get().DeletionTimestamp).NotTo(BeNil())
+		h.expectEvent("RetentionEnded")
+		Expect(counter(metrics.Expirations, "RetentionEnded")).To(Equal(retentionEnded + 1))
+	})
+
+	It("moves the deletion time when the TTL of an expired preview grows", func() {
+		h.r.ExpiredRetention = time.Hour
+		h.create(func(pe *appsv1beta1.PreviewEnv) {
+			pe.Spec.Expiration.Action = appsv1beta1.ExpiryActionScaleToZero
+		})
+		h.reconcile()
+		h.clock.Step(testTTL*time.Second + time.Minute)
+		h.reconcile()
+
+		pe := h.get()
+		pe.Spec.Expiration.TTLSeconds = 3 * testTTL
+		Expect(k8sClient.Update(ctx, pe)).To(Succeed())
+		h.clock.Step(time.Hour) // past the old deletion time
+		h.reconcile()
+		pe = h.get()
+		Expect(pe.DeletionTimestamp).To(BeNil())
+		Expect(pe.Status.Phase).NotTo(Equal(appsv1beta1.PhaseExpired))
+	})
+
 	It("registers its watches with a manager", func() {
 		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 			Scheme:     scheme,
