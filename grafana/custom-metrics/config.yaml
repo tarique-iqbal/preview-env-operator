@@ -1,0 +1,24 @@
+---
+# PreviewEnv metrics. Regenerate the dashboard after editing:
+#   bin/kubebuilder edit --plugins grafana.kubebuilder.io/v1-alpha
+customMetrics:
+  - metric: previewenv_previews
+    type: gauge
+    unit: none
+    expr: sum by(phase) (previewenv_previews{job=\"$job\", namespace=\"$namespace\"})
+  - metric: previewenv_time_to_ready_seconds
+    type: histogram
+    unit: s
+    expr: histogram_quantile(0.90, sum by(le) (rate(previewenv_time_to_ready_seconds_bucket{job=\"$job\", namespace=\"$namespace\"}[1h])))
+  - metric: previewenv_expirations_total
+    type: counter
+    unit: none
+    expr: sum by(action) (increase(previewenv_expirations_total{job=\"$job\", namespace=\"$namespace\"}[1h]))
+  - metric: previewenv_cleanups_total
+    type: counter
+    unit: none
+    expr: sum by(result) (increase(previewenv_cleanups_total{job=\"$job\", namespace=\"$namespace\"}[1h]))
+  - metric: previewenv_conflicts_total
+    type: counter
+    unit: none
+    expr: sum by(reason) (increase(previewenv_conflicts_total{job=\"$job\", namespace=\"$namespace\"}[1h]))

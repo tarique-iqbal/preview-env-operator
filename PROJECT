@@ -6,6 +6,8 @@ cliVersion: 4.16.0
 domain: portfolio.dev
 layout:
 - go.kubebuilder.io/v4
+plugins:
+  grafana.kubebuilder.io/v1-alpha: {}
 projectName: preview-env-operator
 repo: github.com/tarique-iqbal/preview-env-operator
 resources:
