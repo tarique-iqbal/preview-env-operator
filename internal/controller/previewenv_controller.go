@@ -30,6 +30,7 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
+	"github.com/tarique-iqbal/preview-env-operator/internal/metrics"
 )
 
 const (
@@ -97,7 +98,11 @@ func (r *PreviewEnvReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		log.Info("Deleting expired PreviewEnv", "expiresAt", expiresAt.Time)
 		r.Recorder.Eventf(pe, nil, corev1.EventTypeNormal, "Expired", "Delete",
 			"TTL ran out at %s; deleting the preview", expiresAt.UTC().Format(time.RFC3339))
-		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, pe))
+		if err := r.Delete(ctx, pe); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		metrics.Expirations.WithLabelValues(string(appsv1beta1.ExpiryActionDelete)).Inc()
+		return ctrl.Result{}, nil
 	}
 
 	obs := observation{expired: expired}
@@ -221,12 +226,17 @@ func (r *PreviewEnvReconciler) updateStatus(ctx context.Context, pe *appsv1beta1
 	switch status.Phase {
 	case appsv1beta1.PhaseReady:
 		r.Recorder.Eventf(pe, nil, corev1.EventTypeNormal, "Ready", "Reconcile", "Preview is ready")
+		metrics.ObserveFirstReady(pe.UID, pe.CreationTimestamp.Time, r.clock().Now())
 	case appsv1beta1.PhaseExpired:
 		r.Recorder.Eventf(pe, nil, corev1.EventTypeNormal, "ScaledToZero", "Expire",
 			"TTL ran out; scaled the preview to zero")
+		metrics.Expirations.WithLabelValues(string(appsv1beta1.ExpiryActionScaleToZero)).Inc()
 	case appsv1beta1.PhaseFailed:
 		ready := meta.FindStatusCondition(status.Conditions, appsv1beta1.ConditionReady)
 		r.Recorder.Eventf(pe, nil, corev1.EventTypeWarning, ready.Reason, "Reconcile", "%s", ready.Message)
+		if ready.Reason == ReasonNamespaceConflict || ready.Reason == ReasonHostConflict {
+			metrics.Conflicts.WithLabelValues(ready.Reason).Inc()
+		}
 	}
 	return nil
 }

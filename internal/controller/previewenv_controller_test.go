@@ -8,6 +8,9 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -27,6 +30,7 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
+	"github.com/tarique-iqbal/preview-env-operator/internal/metrics"
 )
 
 // envtest runs only the API server: no kubelet, no Deployment controller, no namespace
@@ -191,6 +195,21 @@ func finalizeNamespace(name string) {
 	Expect(k8sClient.SubResource("finalize").Update(ctx, ns)).To(Succeed())
 }
 
+// counter reads one series of a counter vector. Tests compare before and after, because
+// the metrics are process-wide and other specs move them too.
+func counter(vec interface {
+	WithLabelValues(...string) prometheus.Counter
+}, label string) float64 {
+	return testutil.ToFloat64(vec.WithLabelValues(label))
+}
+
+// histogramCount is how many times previewenv_time_to_ready_seconds was observed.
+func histogramCount() uint64 {
+	m := &dto.Metric{}
+	Expect(metrics.TimeToReady.Write(m)).To(Succeed())
+	return m.GetHistogram().GetSampleCount()
+}
+
 func condition(pe *appsv1beta1.PreviewEnv, t string) *metav1.Condition {
 	return meta.FindStatusCondition(pe.Status.Conditions, t)
 }
@@ -253,10 +272,12 @@ var _ = Describe("PreviewEnv Controller", func() {
 		Expect(condition(pe, appsv1beta1.ConditionRouteConfigured).Reason).To(Equal(ReasonRoutePending))
 		Expect(pe.Status.URL).To(BeEmpty())
 
+		before := histogramCount()
 		h.setRouteStatus(metav1.ConditionTrue, "Accepted")
 		h.reconcile()
 		pe = h.get()
 		Expect(pe.Status.Phase).To(Equal(appsv1beta1.PhaseReady))
+		Expect(histogramCount()).To(Equal(before + 1))
 		Expect(condition(pe, appsv1beta1.ConditionReady).Status).To(Equal(metav1.ConditionTrue))
 		Expect(condition(pe, appsv1beta1.ConditionRouteConfigured).Status).To(Equal(metav1.ConditionTrue))
 		Expect(pe.Status.URL).To(Equal("https://" + pe.Spec.Routing.Host))
@@ -332,10 +353,12 @@ var _ = Describe("PreviewEnv Controller", func() {
 		foreign := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: h.namespace()}}
 		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
 
+		conflicts := counter(metrics.Conflicts, ReasonNamespaceConflict)
 		res := h.reconcile()
 		pe := h.get()
 		Expect(pe.Status.Phase).To(Equal(appsv1beta1.PhaseFailed))
 		Expect(condition(pe, appsv1beta1.ConditionReady).Reason).To(Equal(ReasonNamespaceConflict))
+		Expect(counter(metrics.Conflicts, ReasonNamespaceConflict)).To(Equal(conflicts + 1))
 		Expect(res.RequeueAfter).To(Equal(conflictRetryInterval))
 		h.expectEvent(ReasonNamespaceConflict)
 
@@ -355,10 +378,12 @@ var _ = Describe("PreviewEnv Controller", func() {
 		h.create(nil)
 		h.reconcile()
 
+		expirations := counter(metrics.Expirations, "Delete")
 		h.clock.Step(testTTL*time.Second + time.Minute)
 		h.reconcile()
 		Expect(h.get().DeletionTimestamp).NotTo(BeNil())
 		h.expectEvent("Expired")
+		Expect(counter(metrics.Expirations, "Delete")).To(Equal(expirations + 1))
 	})
 
 	It("scales to zero when the TTL runs out with action ScaleToZero, and back up when the TTL grows", func() {
@@ -367,8 +392,10 @@ var _ = Describe("PreviewEnv Controller", func() {
 		})
 		h.reconcile()
 
+		expirations := counter(metrics.Expirations, "ScaleToZero")
 		h.clock.Step(testTTL*time.Second + time.Minute)
 		res := h.reconcile()
+		Expect(counter(metrics.Expirations, "ScaleToZero")).To(Equal(expirations + 1))
 		pe := h.get()
 		Expect(pe.DeletionTimestamp).To(BeNil())
 		Expect(pe.Status.Phase).To(Equal(appsv1beta1.PhaseExpired))
@@ -405,8 +432,10 @@ var _ = Describe("PreviewEnv Controller", func() {
 		Eventually(func() bool {
 			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ns), ns))
 		}).Should(BeTrue())
+		completed := counter(metrics.Cleanups, metrics.CleanupCompleted)
 		h.reconcile()
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, h.key, &appsv1beta1.PreviewEnv{}))).To(BeTrue())
+		Expect(counter(metrics.Cleanups, metrics.CleanupCompleted)).To(Equal(completed + 1))
 	})
 
 	It("removes the finalizer after the cleanup timeout when the namespace is stuck", func() {
@@ -415,8 +444,10 @@ var _ = Describe("PreviewEnv Controller", func() {
 		Expect(k8sClient.Delete(ctx, h.get())).To(Succeed())
 		h.reconcile()
 
+		timedOut := counter(metrics.Cleanups, metrics.CleanupTimedOut)
 		h.clock.Step(DefaultCleanupTimeout + time.Minute)
 		h.reconcile()
+		Expect(counter(metrics.Cleanups, metrics.CleanupTimedOut)).To(Equal(timedOut + 1))
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, h.key, &appsv1beta1.PreviewEnv{}))).To(BeTrue())
 		h.expectEvent("CleanupTimeout")
 	})
@@ -481,8 +512,10 @@ var _ = Describe("PreviewEnv Controller", func() {
 		waitForHostCache(older.key)
 		waitForHostCache(newer.key)
 
+		hostConflicts := counter(metrics.Conflicts, ReasonHostConflict)
 		older.reconcile()
 		newer.reconcile()
+		Expect(counter(metrics.Conflicts, ReasonHostConflict)).To(Equal(hostConflicts + 1))
 		Expect(older.hasRoute()).To(BeTrue())
 		Expect(newer.hasRoute()).To(BeFalse())
 		pe := newer.get()

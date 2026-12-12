@@ -28,6 +28,7 @@ import (
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
 	"github.com/tarique-iqbal/preview-env-operator/internal/controller"
 	"github.com/tarique-iqbal/preview-env-operator/internal/index"
+	"github.com/tarique-iqbal/preview-env-operator/internal/metrics"
 	webhookv1beta1 "github.com/tarique-iqbal/preview-env-operator/internal/webhook/v1beta1"
 	// +kubebuilder:scaffold:imports
 )
@@ -209,6 +210,10 @@ func main() {
 		HostReader:     mgr.GetCache(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "previewenv")
+		os.Exit(1)
+	}
+	if err := metrics.RegisterPhaseCollector(mgr.GetCache()); err != nil {
+		setupLog.Error(err, "Failed to register metrics")
 		os.Exit(1)
 	}
 	// nolint:goconst

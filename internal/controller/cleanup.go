@@ -13,6 +13,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	appsv1beta1 "github.com/tarique-iqbal/preview-env-operator/api/v1beta1"
+	"github.com/tarique-iqbal/preview-env-operator/internal/metrics"
 )
 
 // cleanup runs when pe is being deleted. It deletes the preview namespace, which takes
@@ -29,12 +30,12 @@ func (r *PreviewEnvReconciler) cleanup(ctx context.Context, pe *appsv1beta1.Prev
 	err := r.Get(ctx, types.NamespacedName{Name: NamespaceName(pe)}, ns)
 	switch {
 	case apierrors.IsNotFound(err):
-		return ctrl.Result{}, r.removeFinalizer(ctx, pe)
+		return ctrl.Result{}, r.finishCleanup(ctx, pe, metrics.CleanupCompleted)
 	case err != nil:
 		return ctrl.Result{}, err
 	case !isOwnedBy(ns, pe):
 		// Not ours: never delete it.
-		return ctrl.Result{}, r.removeFinalizer(ctx, pe)
+		return ctrl.Result{}, r.finishCleanup(ctx, pe, metrics.CleanupCompleted)
 	}
 
 	if ns.DeletionTimestamp.IsZero() {
@@ -53,9 +54,19 @@ func (r *PreviewEnvReconciler) cleanup(ctx context.Context, pe *appsv1beta1.Prev
 			"namespace", ns.Name, "waited", waited.String())
 		r.Recorder.Eventf(pe, nil, corev1.EventTypeWarning, "CleanupTimeout", "Cleanup",
 			"Namespace %s still terminating after %s; it is left to Kubernetes", ns.Name, r.CleanupTimeout)
-		return ctrl.Result{}, r.removeFinalizer(ctx, pe)
+		return ctrl.Result{}, r.finishCleanup(ctx, pe, metrics.CleanupTimedOut)
 	}
 	return ctrl.Result{RequeueAfter: cleanupPollInterval}, nil
+}
+
+// finishCleanup releases the finalizer and records how the cleanup ended.
+func (r *PreviewEnvReconciler) finishCleanup(ctx context.Context, pe *appsv1beta1.PreviewEnv, result string) error {
+	if err := r.removeFinalizer(ctx, pe); err != nil {
+		return err
+	}
+	metrics.Cleanups.WithLabelValues(result).Inc()
+	metrics.Forget(pe.UID)
+	return nil
 }
 
 func (r *PreviewEnvReconciler) removeFinalizer(ctx context.Context, pe *appsv1beta1.PreviewEnv) error {
