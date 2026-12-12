@@ -3,8 +3,9 @@
 `preview-env-operator` is a Kubernetes operator that provisions and tears down isolated **preview environments** for pull
 requests and feature branches, all from a single `PreviewEnv` custom resource.
 
-> **Status: early development.** The API, the webhooks and the reconciler work and are covered by envtest
-> tests. Metrics, an end-to-end test on kind and release packaging are still to come. See [Roadmap](#roadmap).
+> **Status: early development.** The API, the webhooks, the reconciler and its metrics work. They are covered by
+> envtest tests and by an end-to-end test on kind with a real Gateway. Release packaging is still to come. See
+> [Roadmap](#roadmap).
 
 ## What it does
 
@@ -76,6 +77,40 @@ kubectl explain pe.spec       # field documentation
   annotation `previewenv.portfolio.dev/conversion-data` and restored when it's written back, so editing a preview
   through v1alpha1 doesn't reset them. A fuzz test round-trips 1000 random objects in each direction.
 
+## Architecture
+
+How a request reaches a preview. The operator writes the objects on the right; the Gateway and Kubernetes do the
+rest:
+
+```
+browser ──► shared Gateway (Envoy Gateway, Istio, Cilium, …)   one wildcard listener, *.preview.example.com
+              │  matches the Host header against HTTPRoutes
+              ▼
+            HTTPRoute  preview-default-pr-1234/app ─┐
+              ▼                                     │  all in the preview's own namespace,
+            Service app ──► pods of Deployment app  │  capped by a ResourceQuota and
+                                                    │  fenced off by a NetworkPolicy
+            ────────────────────────────────────────┘
+```
+
+What one reconcile of a PreviewEnv does:
+
+```
+get PreviewEnv ──► being deleted? ──► cleanup: delete namespace, wait, release finalizer
+      │
+      ├─ add finalizer (before anything is created)
+      ├─ TTL ran out? ──► Delete: delete the PreviewEnv   ScaleToZero: replicas 0, phase Expired
+      ├─ create the namespace, or verify it is ours (never adopt someone else's)
+      ├─ server-side apply: ResourceQuota, NetworkPolicy, Deployment, Service
+      ├─ routing: no Gateway / host held by an older preview? ──► no route, phase Failed
+      │           otherwise apply the HTTPRoute and read the Gateway's answer
+      ├─ write status only if it changed; emit an Event and update metrics on phase changes
+      └─ requeue at the exact moment the TTL runs out
+```
+
+Children are watched too: a deleted Deployment, a rejected route or a removed namespace triggers a reconcile, and
+predicates filter out changes that don't matter.
+
 ## Design
 
 - **Level-triggered, idempotent reconcile.** Child resources are applied with server-side apply or
@@ -101,6 +136,27 @@ kubectl explain pe.spec       # field documentation
 - **Versioned API.** `v1beta1` is the hub and storage version. `v1alpha1` is a spoke that converts through
   the conversion webhook and round-trips without loss.
 
+## Trade-offs
+
+- **One namespace per preview, not one shared namespace.** A namespace is the unit Kubernetes already isolates:
+  quotas, NetworkPolicies, Pod Security and RBAC all attach to it, and deleting it removes everything at once. The
+  cost is that the operator needs cluster-wide permission to create and delete namespaces.
+- **Labels, an annotation and a finalizer instead of owner references.** Owner references can't point from one
+  namespace to another, or from a Namespace to a namespaced object. So the operator watches children by label, maps
+  them back through an owner annotation, and cleans up through its finalizer. The cost is code that Kubernetes'
+  garbage collector would otherwise provide.
+- **Server-side apply for children.** The operator states the fields it owns, and the API server merges them. That
+  makes reconcile idempotent without read-compare-update code, and leaves fields owned by others alone. It still
+  sends a request per child per reconcile, which is fine at preview scale.
+- **CEL first, webhooks second.** Rules on the CRD schema run inside the API server, need no running operator and
+  can't be bypassed. Webhooks handle only what CEL can't see: operator flags and other objects.
+- **The controller decides host conflicts.** A webhook can't check atomically, because two creates can race. The
+  controller applies one deterministic rule, oldest wins, so all contenders agree without coordination.
+- **Fail fast without the Gateway API.** A preview without routing is not useful, so the operator refuses to start
+  rather than run half-working.
+- **Kustomize now, Helm later.** Kustomize is what Kubebuilder generates and keeps in sync with the code. A Helm
+  chart will be generated from it once the API is stable.
+
 ## Roadmap
 
 - [x] Project scaffold: API versions `v1alpha1` / `v1beta1`, conversion, defaulting and validating webhooks
@@ -109,8 +165,8 @@ kubectl explain pe.spec       # field documentation
 - [x] Webhook defaulting and validation
 - [x] Reconciler: finalizer, child resources, status and conditions, TTL requeue, watch predicates
 - [x] Gateway API routing and host conflict resolution
-- [ ] Prometheus metrics, ServiceMonitor, Grafana dashboard
-- [ ] End-to-end test on kind: routing and cleanup
+- [x] Prometheus metrics, ServiceMonitor, Grafana dashboard
+- [x] End-to-end test on kind: routing and cleanup
 
 ## Development
 
@@ -166,10 +222,12 @@ preview-env-operator/
 ├── internal/
 │   ├── controller/            PreviewEnv reconciler: child resources, routing, status, cleanup
 │   ├── index/                 cache field index on spec.routing.host
+│   ├── metrics/               custom Prometheus metrics
 │   └── webhook/v1beta1/       defaulting and validating webhooks, conversion envtests
 ├── test/
 │   ├── e2e/                   end-to-end suite on kind (build tag e2e)
 │   └── utils/                 e2e helpers
+├── grafana/                   Grafana dashboards (generated by the Kubebuilder grafana plugin)
 ├── hack/                      code-generation header
 ├── Dockerfile
 ├── Makefile
@@ -212,6 +270,11 @@ admin provides:
 3. Point the operator at it with `--default-gateway=gateway-system/preview`, or set `spec.routing.gatewayRef` in
    each PreviewEnv.
 
+**The Gateway's proxies must run in the Gateway's namespace.** Each preview's NetworkPolicy admits traffic only
+from its own namespace and from the Gateway's namespace. Istio and Cilium run their proxies there by default. Envoy
+Gateway runs them in `envoy-gateway-system` unless it is configured for `GatewayNamespace` mode, so either use that
+mode or create the Gateway in `envoy-gateway-system`, as the end-to-end test does.
+
 `RouteConfigured` reports what the Gateway answered:
 
 | Reason | Meaning |
@@ -221,6 +284,34 @@ admin provides:
 | `NoGateway` | no `gatewayRef` and no `--default-gateway` (phase `Failed`) |
 | `HostConflict` | an older PreviewEnv holds the host (phase `Failed`) |
 | the Gateway's own reason, e.g. `NotAllowedByListeners` | the Gateway rejected the route (phase `Failed`) |
+
+## Observability
+
+The operator serves Prometheus metrics on its `/metrics` endpoint (HTTPS, with authentication). Besides
+controller-runtime's own metrics, such as `controller_runtime_reconcile_time_seconds` and `workqueue_depth`, it
+adds:
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `previewenv_previews` | gauge | `phase` | PreviewEnvs per phase, counted when scraped |
+| `previewenv_time_to_ready_seconds` | histogram | | from creation to the first `Ready` |
+| `previewenv_expirations_total` | counter | `action` | TTL expiries |
+| `previewenv_cleanups_total` | counter | `result` (`Completed`, `TimedOut`) | finished cleanups |
+| `previewenv_conflicts_total` | counter | `reason` (`NamespaceConflict`, `HostConflict`) | conflicts |
+
+None of them has a per-preview label, so the number of time series doesn't grow with the number of previews.
+
+- **ServiceMonitor:** `config/prometheus/monitor.yaml` is off by default, because it needs the Prometheus Operator
+  CRDs. To enable it, uncomment `- ../prometheus` in `config/default/kustomization.yaml`.
+- **Dashboards:** `grafana/` holds dashboards for the controller runtime, the operator's resource use and the
+  metrics above. Import the JSON files into Grafana. To change the custom panels, edit
+  `grafana/custom-metrics/config.yaml` and run `bin/kubebuilder edit --plugins grafana.kubebuilder.io/v1-alpha`.
+
+## Out of scope
+
+- **Multi-tenant RBAC:** who may create PreviewEnvs in which namespaces is left to the cluster's own RBAC.
+- **TLS for preview hosts:** TLS is expected to end at the shared Gateway, with a wildcard certificate.
+- **DNS:** a wildcard DNS record for the preview domain is expected to point at the Gateway.
 
 ## Deploy
 
