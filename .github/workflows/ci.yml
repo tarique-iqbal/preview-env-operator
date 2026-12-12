@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or PR cancels the run that is still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    uses: ./.github/workflows/lint.yml
+
+  test:
+    name: Tests
+    uses: ./.github/workflows/test.yml
+
+  # The slow kind-based suite runs only when the fast checks pass.
+  e2e:
+    name: E2E Tests
+    needs: [lint, test]
+    uses: ./.github/workflows/test-e2e.yml
