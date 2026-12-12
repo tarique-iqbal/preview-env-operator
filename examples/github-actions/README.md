@@ -11,7 +11,7 @@ PR #42 merged or closed ──► delete PreviewEnv pr-42; the operator removes 
 ```
 
 The workflow lives in your **application** repository. It needs a cluster that runs the operator, with a Gateway
-for the preview domain and a wildcard DNS record pointing at it. See the main README's Routing section.
+for the preview domain and a wildcard DNS record pointing at it. See [Routing](../../docs/routing.md#cluster-setup).
 
 ## Setup
 
