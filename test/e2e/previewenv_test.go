@@ -181,6 +181,7 @@ spec:
 		_, _ = kubectl("delete", "previewenvs.v1beta1.apps.portfolio.dev", peName, peAlphaName,
 			"-n", peNamespace, "--ignore-not-found", "--timeout=3m")
 		_, _ = kubectl("delete", "namespace", clientNamespace, "--ignore-not-found")
+		_, _ = kubectl("delete", "-f", "examples/github-actions/rbac.yaml", "--ignore-not-found")
 		_, _ = kubectl("delete", "gateway", gatewayName, "-n", gatewayNamespace, "--ignore-not-found")
 		_, _ = kubectl("delete", "gatewayclass", "e2e", "--ignore-not-found")
 		_, _ = kubectl("delete", "envoyproxy", "e2e", "-n", proxyNamespace, "--ignore-not-found")
@@ -324,6 +325,49 @@ spec:
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(ContainSubstring(`previewenv_previews{phase="Ready"} 2`))
 		Expect(out).To(MatchRegexp(`previewenv_time_to_ready_seconds_count \d+`))
+	})
+
+	It("gives the example workflow's ServiceAccount only what it needs", func() {
+		_, err := kubectl("apply", "-f", "examples/github-actions/rbac.yaml")
+		Expect(err).NotTo(HaveOccurred())
+		const sa = "system:serviceaccount:previews:preview-deployer"
+
+		for _, check := range []struct {
+			args []string
+			want string
+		}{
+			{[]string{"create", "previewenvs.apps.portfolio.dev", "-n", "previews"}, "yes"},
+			{[]string{"patch", "previewenvs.apps.portfolio.dev", "-n", "previews"}, "yes"},
+			{[]string{"delete", "previewenvs.apps.portfolio.dev", "-n", "previews"}, "yes"},
+			{[]string{"get", "secrets", "-n", "previews"}, "no"},
+			{[]string{"get", "pods", "-n", "previews"}, "no"},
+			{[]string{"create", "previewenvs.apps.portfolio.dev", "-n", peNamespace}, "no"},
+			{[]string{"get", "pods", "-n", previewNamespace(peName)}, "no"},
+		} {
+			args := append([]string{"auth", "can-i", "--as", sa}, check.args...)
+			out, _ := kubectl(args...) // can-i exits 1 for "no"
+			Expect(strings.TrimSpace(out)).To(Equal(check.want), "kubectl %s", strings.Join(args, " "))
+		}
+
+		By("applying a PreviewEnv as the ServiceAccount, through the webhooks (server-side dry run)")
+		cmd := exec.Command("kubectl", "apply", "--server-side", "--field-manager=github-actions",
+			"--dry-run=server", "--as", sa, "-f", "-")
+		cmd.Stdin = strings.NewReader(fmt.Sprintf(`
+apiVersion: apps.portfolio.dev/v1beta1
+kind: PreviewEnv
+metadata:
+  name: pr-42
+  namespace: previews
+spec:
+  source:
+    prNumber: 42
+    branch: feature/login
+  image: %s
+  routing:
+    host: %s
+`, previewImage, peHost("pr-42")))
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
 	})
 
 	It("cleans up everything when the previews are deleted", func() {

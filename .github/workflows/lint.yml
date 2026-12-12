@@ -29,3 +29,6 @@ jobs:
         run: make lint-config
       - name: Run linter
         run: make lint
+      # The runner has shellcheck, so actionlint also checks every run: script.
+      - name: Lint workflows
+        run: make lint-workflows
