@@ -1,0 +1,189 @@
+# Preview environment per pull request, using preview-env-operator.
+#
+# Copy this file into your application repository as .github/workflows/preview.yml.
+# Setup (RBAC, the PREVIEW_KUBECONFIG secret, the PREVIEW_NAMESPACE and PREVIEW_DOMAIN
+# variables) is described in README.md next to this file.
+#
+#   PR opened or pushed: build the image, apply PreviewEnv pr-<number>, wait for Ready,
+#                        and post the URL as a PR comment.
+#   PR closed:           delete the PreviewEnv; the operator removes its namespace.
+name: Preview
+
+on:
+  # Not pull_request_target: it would run code from forks with this repository's secrets.
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions: {}
+
+# One run per PR at a time. A new push cancels the previous run; closing the PR cancels
+# a deploy that is still running.
+concurrency:
+  group: preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PR_NUMBER: ${{ github.event.pull_request.number }}
+  PREVIEW_NAME: pr-${{ github.event.pull_request.number }}
+  PREVIEW_NAMESPACE: ${{ vars.PREVIEW_NAMESPACE }}
+  # Hidden first line of the PR comment, so each run updates the same comment.
+  MARKER: "<!-- preview-env-operator -->"
+  # Forks get a read-only token and no secrets: they build, but don't push or deploy.
+  SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+
+jobs:
+  build:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Name the image
+        id: image
+        env:
+          REPOSITORY: ${{ github.repository }}
+          # The PR's head commit, not the merge commit GitHub checks out.
+          SHA: ${{ github.event.pull_request.head.sha }}
+        # The tag is the commit SHA, so every push changes spec.image and the operator
+        # rolls it out. Image names must be lowercase.
+        run: echo "image=ghcr.io/${REPOSITORY,,}:sha-${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        if: env.SAME_REPO == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: ${{ env.SAME_REPO == 'true' }}
+          tags: ${{ steps.image.outputs.image }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pull-requests: write
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      HOST: pr-${{ github.event.pull_request.number }}.${{ vars.PREVIEW_DOMAIN }}
+      # User-controlled text such as the branch name reaches the shell only through env,
+      # never through ${{ }} inside run: that would allow script injection.
+      BRANCH: ${{ github.event.pull_request.head.ref }}
+      REPO_NAME: ${{ github.event.repository.name }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Configure cluster access
+        env:
+          KUBECONFIG_DATA: ${{ secrets.PREVIEW_KUBECONFIG }}
+        run: |
+          umask 077
+          printf '%s' "$KUBECONFIG_DATA" > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Apply the PreviewEnv
+        # A re-apply updates the image; the TTL still counts from the first apply.
+        run: |
+          # The CRD allows only these characters in a branch name, at most 200 of them.
+          # Replacing the rest also keeps the branch name from changing the YAML below.
+          SAFE_BRANCH=$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9._/-' '-' | cut -c1-200)
+          kubectl apply --server-side --field-manager=github-actions -f - <<EOF
+          apiVersion: apps.portfolio.dev/v1beta1
+          kind: PreviewEnv
+          metadata:
+            name: ${PREVIEW_NAME}
+            namespace: ${PREVIEW_NAMESPACE}
+            labels:
+              app.kubernetes.io/part-of: ${REPO_NAME}
+          spec:
+            source:
+              prNumber: ${PR_NUMBER}
+              branch: "${SAFE_BRANCH}"
+            image: ${IMAGE}
+            port: 8080
+            expiration:
+              ttlSeconds: 604800 # 7 days
+            routing:
+              host: ${HOST}
+          EOF
+
+      - name: Wait for Ready
+        run: |
+          if ! kubectl wait "previewenv/${PREVIEW_NAME}" -n "${PREVIEW_NAMESPACE}" \
+              --for=jsonpath='{.status.phase}'=Ready --timeout=5m; then
+            echo "::error::PreviewEnv ${PREVIEW_NAME} did not become Ready"
+            kubectl get previewenv "${PREVIEW_NAME}" -n "${PREVIEW_NAMESPACE}" \
+              -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+            kubectl events -n "${PREVIEW_NAMESPACE}" --for "previewenv/${PREVIEW_NAME}"
+            exit 1
+          fi
+
+      - name: Comment the URL on the PR
+        run: |
+          url=$(kubectl get previewenv "${PREVIEW_NAME}" -n "${PREVIEW_NAMESPACE}" -o jsonpath='{.status.url}')
+          body=$(printf "%s\n**Preview:** %s\n\nCommit \`%s\`, image \`%s\`." "$MARKER" "$url" "$SHA" "$IMAGE")
+          # Update the comment that carries the marker, or create it.
+          id=$(gh api --paginate "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"${MARKER}\"))) | .id" |
+            head -n1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/${GH_REPO}/issues/comments/${id}" -f body="$body" > /dev/null
+          else
+            gh api -X POST "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" -f body="$body" > /dev/null
+          fi
+
+  cleanup:
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Configure cluster access
+        env:
+          KUBECONFIG_DATA: ${{ secrets.PREVIEW_KUBECONFIG }}
+        run: |
+          umask 077
+          printf '%s' "$KUBECONFIG_DATA" > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Delete the PreviewEnv
+        # The operator's finalizer removes the namespace in the background. If this job
+        # never runs, the TTL still deletes the preview.
+        run: |
+          kubectl delete previewenv "${PREVIEW_NAME}" -n "${PREVIEW_NAMESPACE}" --ignore-not-found --wait=false
+
+      - name: Update the PR comment
+        run: |
+          body=$(printf '%s\n**Preview:** deleted, the PR is closed.' "$MARKER")
+          id=$(gh api --paginate "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"${MARKER}\"))) | .id" |
+            head -n1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/${GH_REPO}/issues/comments/${id}" -f body="$body" > /dev/null
+          fi
