@@ -67,6 +67,8 @@ type PreviewEnvReconciler struct {
 	// ExpiredRetention is how long an Expired (ScaleToZero) preview is kept before it is
 	// deleted; 0 keeps it forever.
 	ExpiredRetention time.Duration
+	// AllowedIngressNamespaces may reach previews in addition to the Gateway's namespace.
+	AllowedIngressNamespaces []string
 }
 
 // +kubebuilder:rbac:groups=apps.portfolio.dev,resources=previewenvs,verbs=get;list;watch;create;update;patch;delete
@@ -231,7 +233,7 @@ func (r *PreviewEnvReconciler) applyChildren(ctx context.Context, pe *appsv1beta
 	dep := desiredDeployment(pe, replicas)
 	for _, obj := range []runtime.ApplyConfiguration{
 		desiredResourceQuota(pe),
-		desiredNetworkPolicy(pe),
+		desiredNetworkPolicy(pe, r.AllowedIngressNamespaces),
 		dep,
 		desiredService(pe),
 	} {

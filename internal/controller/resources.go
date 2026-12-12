@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"slices"
+
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -60,18 +62,28 @@ func desiredResourceQuota(pe *appsv1beta1.PreviewEnv) *corev1ac.ResourceQuotaApp
 		WithSpec(corev1ac.ResourceQuotaSpec().WithHard(quotaHard))
 }
 
-// desiredNetworkPolicy allows ingress only from the preview's own namespace and from
-// the Gateway's namespace. Egress is not restricted.
-func desiredNetworkPolicy(pe *appsv1beta1.PreviewEnv) *networkingv1ac.NetworkPolicyApplyConfiguration {
-	rules := []*networkingv1ac.NetworkPolicyIngressRuleApplyConfiguration{
-		networkingv1ac.NetworkPolicyIngressRule().WithFrom(
-			networkingv1ac.NetworkPolicyPeer().WithPodSelector(metav1ac.LabelSelector())),
-	}
+// desiredNetworkPolicy allows ingress only from the preview's own namespace, from the
+// Gateway's namespace and from the extra namespaces the operator was configured with
+// (--allowed-ingress-namespaces), for Gateways whose proxies run elsewhere. Egress is
+// not restricted.
+func desiredNetworkPolicy(pe *appsv1beta1.PreviewEnv, extra []string) *networkingv1ac.NetworkPolicyApplyConfiguration {
+	namespaces := make([]string, 0, 1+len(extra))
 	if gw := pe.Spec.Routing.GatewayRef; gw != nil && gw.Namespace != "" {
+		namespaces = append(namespaces, gw.Namespace)
+	}
+	for _, ns := range extra {
+		if !slices.Contains(namespaces, ns) {
+			namespaces = append(namespaces, ns)
+		}
+	}
+	rules := make([]*networkingv1ac.NetworkPolicyIngressRuleApplyConfiguration, 0, 1+len(namespaces))
+	rules = append(rules, networkingv1ac.NetworkPolicyIngressRule().WithFrom(
+		networkingv1ac.NetworkPolicyPeer().WithPodSelector(metav1ac.LabelSelector())))
+	for _, ns := range namespaces {
 		rules = append(rules, networkingv1ac.NetworkPolicyIngressRule().WithFrom(
 			networkingv1ac.NetworkPolicyPeer().WithNamespaceSelector(
 				metav1ac.LabelSelector().WithMatchLabels(map[string]string{
-					corev1.LabelMetadataName: gw.Namespace,
+					corev1.LabelMetadataName: ns,
 				}))))
 	}
 	return networkingv1ac.NetworkPolicy(networkPolicyName, NamespaceName(pe)).

@@ -56,6 +56,7 @@ func main() {
 	var defaultGateway, allowedImageRegistries, allowedHostSuffixes string
 	var cleanupTimeout, expiredRetention time.Duration
 	var maxPreviews, maxPreviewsPerNamespace int
+	var allowedIngressNamespaces string
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
@@ -89,6 +90,9 @@ func main() {
 		"Most active previews per PreviewEnv namespace; more wait in phase Pending. 0 means no limit.")
 	flag.DurationVar(&expiredRetention, "expired-retention", controller.DefaultExpiredRetention,
 		"How long a preview that expired with action ScaleToZero is kept before it is deleted. 0 keeps it forever.")
+	flag.StringVar(&allowedIngressNamespaces, "allowed-ingress-namespaces", "",
+		"Comma-separated namespaces whose pods may reach previews, besides the Gateway's namespace, "+
+			"e.g. where the Gateway implementation runs its proxies.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
@@ -215,14 +219,15 @@ func main() {
 	}
 
 	if err := (&controller.PreviewEnvReconciler{
-		Client:                  mgr.GetClient(),
-		Scheme:                  mgr.GetScheme(),
-		Recorder:                mgr.GetEventRecorder("previewenv-controller"),
-		CleanupTimeout:          cleanupTimeout,
-		CacheReader:             mgr.GetCache(),
-		MaxPreviews:             maxPreviews,
-		MaxPreviewsPerNamespace: maxPreviewsPerNamespace,
-		ExpiredRetention:        expiredRetention,
+		Client:                   mgr.GetClient(),
+		Scheme:                   mgr.GetScheme(),
+		Recorder:                 mgr.GetEventRecorder("previewenv-controller"),
+		CleanupTimeout:           cleanupTimeout,
+		CacheReader:              mgr.GetCache(),
+		MaxPreviews:              maxPreviews,
+		MaxPreviewsPerNamespace:  maxPreviewsPerNamespace,
+		ExpiredRetention:         expiredRetention,
+		AllowedIngressNamespaces: webhookv1beta1.SplitList(allowedIngressNamespaces),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "previewenv")
 		os.Exit(1)

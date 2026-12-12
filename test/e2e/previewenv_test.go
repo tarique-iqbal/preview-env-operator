@@ -20,9 +20,11 @@ import (
 // Gateway), a real kubelet and a real namespace controller: what envtest can't cover.
 
 const (
-	// The Gateway lives in Envoy Gateway's own namespace, where Envoy runs its proxies,
-	// so the preview NetworkPolicy (which admits the Gateway's namespace) lets them in.
-	gatewayNamespace = utils.EnvoyGatewayNamespace
+	// The Gateway lives in its own namespace, but Envoy Gateway runs the proxies in its
+	// namespace. The preview NetworkPolicy admits them only through
+	// --allowed-ingress-namespaces, so the routing spec also proves that flag.
+	gatewayNamespace = "gateway-system"
+	proxyNamespace   = utils.EnvoyGatewayNamespace
 	gatewayName      = "preview"
 	previewDomain    = "preview.example.com"
 	previewImage     = "nginxinc/nginx-unprivileged:stable-alpine"
@@ -94,16 +96,23 @@ func previewEnvSpecs() {
 	var envoyService string
 
 	BeforeAll(func() {
-		By("pointing the operator at the e2e Gateway")
+		By("pointing the operator at the e2e Gateway and admitting Envoy's proxies")
 		_, err := kubectl("patch", "deployment", managerName, "-n", namespace, "--type=json", "-p",
 			fmt.Sprintf(`[{"op":"add","path":"/spec/template/spec/containers/0/args/-",`+
-				`"value":"--default-gateway=%s/%s"}]`, gatewayNamespace, gatewayName))
+				`"value":"--default-gateway=%s/%s"},`+
+				`{"op":"add","path":"/spec/template/spec/containers/0/args/-",`+
+				`"value":"--allowed-ingress-namespaces=%s"}]`, gatewayNamespace, gatewayName, proxyNamespace))
 		Expect(err).NotTo(HaveOccurred())
 		_, err = kubectl("rollout", "status", "deployment/"+managerName, "-n", namespace, "--timeout=3m")
 		Expect(err).NotTo(HaveOccurred())
 
 		By("creating the GatewayClass and the shared Gateway")
 		_, err = kubectlApply(fmt.Sprintf(`
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[2]s
+---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
 metadata:
@@ -131,22 +140,22 @@ spec:
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
-  name: %[2]s
-  namespace: %[1]s
+  name: %[3]s
+  namespace: %[2]s
 spec:
   gatewayClassName: e2e
   listeners:
     - name: http
       protocol: HTTP
       port: 80
-      hostname: "*.%[3]s"
+      hostname: "*.%[4]s"
       allowedRoutes:
         namespaces:
           from: Selector
           selector:
             matchLabels:
               previewenv.portfolio.dev/preview: "true"
-`, gatewayNamespace, gatewayName, previewDomain))
+`, proxyNamespace, gatewayNamespace, gatewayName, previewDomain))
 		Expect(err).NotTo(HaveOccurred())
 		_, err = kubectl("wait", "gateway/"+gatewayName, "-n", gatewayNamespace,
 			"--for=condition=Programmed", "--timeout=4m")
@@ -154,7 +163,7 @@ spec:
 
 		By("finding the Envoy Service of the Gateway")
 		Eventually(func(g Gomega) {
-			out, err := kubectl("get", "service", "-n", gatewayNamespace, "-l",
+			out, err := kubectl("get", "service", "-n", proxyNamespace, "-l",
 				"gateway.envoyproxy.io/owning-gateway-name="+gatewayName+
 					",gateway.envoyproxy.io/owning-gateway-namespace="+gatewayNamespace,
 				"-o", "jsonpath={.items[0].metadata.name}")
@@ -174,7 +183,8 @@ spec:
 		_, _ = kubectl("delete", "namespace", clientNamespace, "--ignore-not-found")
 		_, _ = kubectl("delete", "gateway", gatewayName, "-n", gatewayNamespace, "--ignore-not-found")
 		_, _ = kubectl("delete", "gatewayclass", "e2e", "--ignore-not-found")
-		_, _ = kubectl("delete", "envoyproxy", "e2e", "-n", gatewayNamespace, "--ignore-not-found")
+		_, _ = kubectl("delete", "envoyproxy", "e2e", "-n", proxyNamespace, "--ignore-not-found")
+		_, _ = kubectl("delete", "namespace", gatewayNamespace, "--ignore-not-found")
 		_, _ = kubectl("delete", "pod", "curl-preview-metrics", "-n", namespace, "--ignore-not-found")
 	})
 
@@ -227,7 +237,7 @@ spec:
 	})
 
 	It("routes the preview's host through the Gateway, and nothing else", func() {
-		url := fmt.Sprintf("http://%s.%s.svc.cluster.local/", envoyService, gatewayNamespace)
+		url := fmt.Sprintf("http://%s.%s.svc.cluster.local/", envoyService, proxyNamespace)
 		Eventually(func() string {
 			return curlFrom(clientNamespace, "curl-route", url, peHost(peName))
 		}, 2*time.Minute, 5*time.Second).Should(Equal("200"))
@@ -328,7 +338,7 @@ spec:
 			}, 3*time.Minute).Should(HaveOccurred(), "namespace %s should be gone", ns)
 		}
 
-		url := fmt.Sprintf("http://%s.%s.svc.cluster.local/", envoyService, gatewayNamespace)
+		url := fmt.Sprintf("http://%s.%s.svc.cluster.local/", envoyService, proxyNamespace)
 		Eventually(func() string {
 			return curlFrom(clientNamespace, "curl-gone", url, peHost(peName))
 		}, 2*time.Minute, 5*time.Second).Should(Equal("404"))

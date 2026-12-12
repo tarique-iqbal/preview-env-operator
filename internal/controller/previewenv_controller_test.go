@@ -683,6 +683,22 @@ var _ = Describe("PreviewEnv Controller", func() {
 		Expect(pe.Status.Phase).NotTo(Equal(appsv1beta1.PhaseExpired))
 	})
 
+	It("lets extra namespaces through the NetworkPolicy", func() {
+		h.r.AllowedIngressNamespaces = []string{"envoy-gateway-system"}
+		h.create(nil)
+		h.reconcile()
+
+		np := &networkingv1.NetworkPolicy{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: h.namespace(), Name: networkPolicyName}, np)).To(Succeed())
+		var allowed []string
+		for _, rule := range np.Spec.Ingress {
+			if sel := rule.From[0].NamespaceSelector; sel != nil {
+				allowed = append(allowed, sel.MatchLabels[corev1.LabelMetadataName])
+			}
+		}
+		Expect(allowed).To(Equal([]string{"gateway-system", "envoy-gateway-system"}))
+	})
+
 	It("registers its watches with a manager", func() {
 		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 			Scheme:     scheme,

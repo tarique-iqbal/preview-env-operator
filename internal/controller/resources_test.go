@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -173,7 +174,7 @@ func TestDesiredService(t *testing.T) {
 
 func TestDesiredNetworkPolicy(t *testing.T) {
 	pe := testPreviewEnv()
-	np := desiredNetworkPolicy(pe)
+	np := desiredNetworkPolicy(pe, nil)
 	if len(np.Spec.Ingress) != 2 {
 		t.Fatalf("ingress rules = %d, want 2 (own namespace, gateway namespace)", len(np.Spec.Ingress))
 	}
@@ -182,8 +183,18 @@ func TestDesiredNetworkPolicy(t *testing.T) {
 		t.Errorf("gateway namespace = %q", gw)
 	}
 
+	// Extra namespaces get a rule each; the Gateway's namespace is not repeated.
+	np = desiredNetworkPolicy(pe, []string{"envoy-gateway-system", "gateway-system", "monitoring"})
+	namespaces := make([]string, 0, len(np.Spec.Ingress)-1)
+	for _, rule := range np.Spec.Ingress[1:] {
+		namespaces = append(namespaces, rule.From[0].NamespaceSelector.MatchLabels[corev1.LabelMetadataName])
+	}
+	if !slices.Equal(namespaces, []string{"gateway-system", "envoy-gateway-system", "monitoring"}) {
+		t.Errorf("allowed namespaces = %v", namespaces)
+	}
+
 	pe.Spec.Routing.GatewayRef = nil
-	if got := desiredNetworkPolicy(pe); len(got.Spec.Ingress) != 1 {
+	if got := desiredNetworkPolicy(pe, nil); len(got.Spec.Ingress) != 1 {
 		t.Errorf("ingress rules without gateway = %d, want 1", len(got.Spec.Ingress))
 	}
 }
