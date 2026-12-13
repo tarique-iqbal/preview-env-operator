@@ -12,7 +12,7 @@ How to build, test and change the operator. Back to the [README](../README.md).
 
 ## Prerequisites
 
-- **Go 1.26.** `go.mod` pins `toolchain go1.26.11`; an older local Go downloads it automatically
+- **Go 1.26.** `go.mod` pins `toolchain go1.26.12`; an older local Go downloads it automatically
   (`GOTOOLCHAIN=auto`). Don't fall back to go1.26.0: its `go test -coverprofile` fails on packages without tests.
 - **Docker, kubectl and [kind](https://kind.sigs.k8s.io/)** for the end-to-end tests.
 - **For a real cluster:** cert-manager, the Gateway API CRDs and a Gateway implementation

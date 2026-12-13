@@ -12,7 +12,7 @@ This is a Kubernetes operator built with Kubebuilder v4.16.0 and controller-runt
 
 ## Toolchain
 
-- `go.mod` declares `go 1.26.0` and pins `toolchain go1.26.11`. If the local Go is older, `GOTOOLCHAIN=auto` downloads the pinned version. Don't drop back to go1.26.0: it breaks `make test`, because `-coverprofile` fails with `no such tool "covdata"` on packages that have no tests.
+- `go.mod` declares `go 1.26.0` and pins `toolchain go1.26.12`. If the local Go is older, `GOTOOLCHAIN=auto` downloads the pinned version. Don't drop back to go1.26.0: it breaks `make test`, because `-coverprofile` fails with `no such tool "covdata"` on packages that have no tests.
 - The Makefile installs tools such as controller-gen, kustomize, setup-envtest and golangci-lint into `bin/`, which is gitignored. The kubebuilder CLI is also kept at `bin/kubebuilder`. Use it to scaffold new APIs and webhooks.
 
 ## Commands
