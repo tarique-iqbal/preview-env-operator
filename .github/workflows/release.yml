@@ -1,0 +1,209 @@
+name: Release
+
+# Pushing a tag vMAJOR.MINOR.PATCH (or vMAJOR.MINOR.PATCH-rc.N) on main publishes a release:
+#   1. lint, tests and e2e run again on the tagged commit;
+#   2. the image is built for linux/amd64 and linux/arm64, pushed to GHCR with an SBOM and
+#      provenance, and signed with cosign (keyless, through this workflow's OIDC identity);
+#   3. install.yaml is built with the image pinned by digest and attached to a GitHub Release.
+#
+# Starting it by hand from the Actions tab is a dry run: everything is built and install.yaml
+# is uploaded as a workflow artifact, but nothing is pushed or released.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+# Never run two releases of the same ref at once, and never cancel one halfway.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      publish: ${{ steps.version.outputs.publish }}
+      image: ${{ steps.version.outputs.image }}
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine the version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          image="ghcr.io/${REPOSITORY,,}"
+          if [ "$REF_TYPE" != "tag" ]; then
+            echo "Dry run from ${REF_NAME}: nothing will be published."
+            version="v0.0.0-dryrun.${GITHUB_SHA::7}" prerelease=true publish=false
+          else
+            if ! [[ "$REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Tag ${REF_NAME} is not a semantic version such as v0.1.0 or v0.2.0-rc.1"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::Tag ${REF_NAME} points to a commit that is not on main"
+              exit 1
+            fi
+            version="$REF_NAME" publish=true prerelease=false
+            if [[ "$REF_NAME" == *-* ]]; then prerelease=true; fi
+          fi
+          {
+            echo "image=${image}"
+            echo "version=${version}"
+            echo "prerelease=${prerelease}"
+            echo "publish=${publish}"
+          } >> "$GITHUB_OUTPUT"
+
+  # What ships must have passed the same checks as main, on exactly this commit.
+  lint:
+    needs: prepare
+    permissions:
+      contents: read
+    uses: ./.github/workflows/lint.yml
+
+  test:
+    needs: prepare
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+
+  e2e:
+    needs: [lint, test]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test-e2e.yml
+
+  image:
+    name: Build, push and sign the image
+    needs: [prepare, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # push to GHCR
+      id-token: write # cosign keyless signing
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PUBLISH: ${{ needs.prepare.outputs.publish }}
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The Dockerfile cross-compiles, so no QEMU is needed for arm64.
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ github.sha }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Install cosign
+        if: env.PUBLISH == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the image
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+  release:
+    name: Publish the release
+    needs: [prepare, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      DIGEST: ${{ needs.image.outputs.digest }}
+      PUBLISH: ${{ needs.prepare.outputs.publish }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0 # release notes need the previous tag
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      # Pinned by digest, so install.yaml deploys exactly the image that was tested and signed.
+      # A dry run pushes nothing, so it has no digest and uses the tag instead.
+      - name: Build install.yaml
+        run: |
+          if [ -n "$DIGEST" ] && [ "$PUBLISH" = "true" ]; then
+            make build-installer IMG="${IMAGE}@${DIGEST}"
+          else
+            make build-installer IMG="${IMAGE}:${VERSION}"
+          fi
+
+      - name: Write the release notes
+        run: |
+          # A dry run has no tag; a local one lets the script find the commits since the last release.
+          if [ "$PUBLISH" != "true" ]; then git tag "$VERSION" HEAD; fi
+          hack/release-notes.sh "$VERSION" "$IMAGE" "$DIGEST" | tee "$RUNNER_TEMP/notes.md"
+
+      - name: Upload install.yaml (dry run)
+        if: env.PUBLISH != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run
+          path: |
+            dist/install.yaml
+            ${{ runner.temp }}/notes.md
+
+      - name: Create the GitHub Release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+          gh release create "$VERSION" dist/install.yaml \
+            --verify-tag --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
