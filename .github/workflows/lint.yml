@@ -25,6 +25,8 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Check generated files and go.mod
+        run: make verify
       - name: Check linter configuration
         run: make lint-config
       - name: Run linter
@@ -32,3 +34,5 @@ jobs:
       # The runner has shellcheck, so actionlint also checks every run: script.
       - name: Lint workflows
         run: make lint-workflows
+      - name: Check for vulnerabilities
+        run: make vulncheck

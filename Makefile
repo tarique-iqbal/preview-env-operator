@@ -106,6 +106,19 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 lint-config: golangci-lint ## Verify golangci-lint linter configuration
 	"$(GOLANGCI_LINT)" config verify
 
+.PHONY: verify
+verify: manifests generate fmt ## Fail if generated files, formatting or go.mod/go.sum are out of date (needs a clean tree)
+	go mod tidy
+	@if [ -n "$$(git status --porcelain)" ]; then \
+		git status --short; git --no-pager diff; \
+		echo "Generated files are out of date: run 'make manifests generate fmt && go mod tidy' and commit the result."; \
+		exit 1; \
+	fi
+
+.PHONY: vulncheck
+vulncheck: govulncheck ## Report known vulnerabilities in code the manager calls
+	"$(GOVULNCHECK)" ./...
+
 .PHONY: lint-workflows
 lint-workflows: actionlint ## Lint the GitHub workflows and the example workflow (runs shellcheck when installed)
 	"$(ACTIONLINT)" .github/workflows/*.yml examples/github-actions/*.yml
@@ -199,6 +212,7 @@ CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
 ACTIONLINT ?= $(LOCALBIN)/actionlint
+GOVULNCHECK ?= $(LOCALBIN)/govulncheck
 
 ## Tool Versions
 KUSTOMIZE_VERSION ?= v5.8.1
@@ -216,6 +230,7 @@ ENVTEST_K8S_VERSION ?= $(shell v='$(call gomodver,k8s.io/api)'; \
 
 GOLANGCI_LINT_VERSION ?= v2.13.1
 ACTIONLINT_VERSION ?= v1.7.12
+GOVULNCHECK_VERSION ?= v1.11.0
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
 $(KUSTOMIZE): $(LOCALBIN)
@@ -253,6 +268,11 @@ $(GOLANGCI_LINT): $(LOCALBIN)
 actionlint: $(ACTIONLINT) ## Download actionlint locally if necessary.
 $(ACTIONLINT): $(LOCALBIN)
 	$(call go-install-tool,$(ACTIONLINT),github.com/rhysd/actionlint/cmd/actionlint,$(ACTIONLINT_VERSION))
+
+.PHONY: govulncheck
+govulncheck: $(GOVULNCHECK) ## Download govulncheck locally if necessary.
+$(GOVULNCHECK): $(LOCALBIN)
+	$(call go-install-tool,$(GOVULNCHECK),golang.org/x/vuln/cmd/govulncheck,$(GOVULNCHECK_VERSION))
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
 # $1 - target path with name of binary
