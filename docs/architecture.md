@@ -230,4 +230,5 @@ cache reconciles every PreviewEnv again.
   the preview author's, and keeping them out of the API avoids conversion code.
 - **Fail fast without the Gateway API.** A preview without routing isn't useful, so the operator refuses to start
   rather than run half-working.
-- **Kustomize now, Helm later.** Kustomize is what Kubebuilder generates and keeps in sync with the code.
+- **Kustomize for packaging.** Kustomize is what Kubebuilder generates and keeps in sync with the code; releases ship
+  its output as a single `install.yaml`.

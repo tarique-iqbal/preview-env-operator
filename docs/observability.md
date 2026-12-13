@@ -137,6 +137,7 @@ The manager writes structured logs with zap: readable key/value lines in develop
 
 | Message | Meaning |
 |---|---|
+| `Starting manager` (`version`, `commit`) | the manager started; identifies the build |
 | `Created Namespace` | provisioning started |
 | `Changed PreviewEnv phase` (`from`, `to`) | every phase transition |
 | `Deleting expired PreviewEnv` | TTL ran out with `Delete` |

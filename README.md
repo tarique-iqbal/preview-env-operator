@@ -3,9 +3,10 @@
 `preview-env-operator` is a Kubernetes operator that provisions and tears down isolated **preview environments** for pull
 requests and feature branches, all from a single `PreviewEnv` custom resource.
 
-> **Status: early development.** The API, the webhooks, the reconciler and its metrics work. They are covered by
-> envtest tests and by an end-to-end test on kind with a real Gateway. Release packaging is still to come. See
-> [Roadmap](#roadmap).
+> **Status: beta.** The API is `v1beta1` and versions are `v0.x`, so a minor release may still change it; breaking
+> changes are called out in the release notes. The operator is covered by envtest tests and by an end-to-end test on
+> kind with a real Gateway. Releases publish a signed multi-arch image and a one-file installer. See
+> [Out of scope](#out-of-scope) for what it deliberately leaves to the cluster.
 
 ## What it does
 
@@ -65,21 +66,24 @@ You need a cluster with [cert-manager](https://cert-manager.io/), the
 [Gateway API](https://gateway-api.sigs.k8s.io/) CRDs (standard channel), a Gateway implementation and a shared
 Gateway for the preview domain. [Routing](docs/routing.md#cluster-setup) walks through that setup.
 
+Install the latest release:
+
 ```sh
-make docker-build docker-push IMG=<registry>/preview-env-operator:<tag>
-make deploy IMG=<registry>/preview-env-operator:<tag>
+kubectl apply -f https://github.com/tarique-iqbal/preview-env-operator/releases/latest/download/install.yaml
 ```
 
-Set the operator's flags, at least `--default-gateway=<namespace>/<name>`, in `config/manager/manager.yaml`
-([Configuration](docs/configuration.md)). Then create a preview:
+Add the operator's flags, at least `--default-gateway=<namespace>/<name>`, to the manager Deployment
+(`kubectl edit deployment -n preview-env-operator-system preview-env-operator-controller-manager`; see
+[Configuration](docs/configuration.md)). Then create a preview:
 
 ```sh
-kubectl apply -f config/samples/apps_v1beta1_previewenv.yaml
+kubectl apply -f https://raw.githubusercontent.com/tarique-iqbal/preview-env-operator/main/config/samples/apps_v1beta1_previewenv.yaml
 kubectl get pe -w
 ```
 
-To build a single-file installer instead, run `make build-installer IMG=…`; it writes `dist/install.yaml`. Remove
-everything with `make undeploy`.
+To deploy from source instead: `make docker-build docker-push IMG=<registry>/preview-env-operator:<tag>`, then
+`make deploy IMG=…` (remove with `make undeploy`). Releases and how to verify them are described in
+[Releasing](docs/releasing.md).
 
 ## Use it from CI
 
@@ -99,6 +103,7 @@ the PR closes, it deletes the PreviewEnv. It comes with least-privilege RBAC and
 | [Configuration](docs/configuration.md) | every manager flag, with examples |
 | [Observability](docs/observability.md) | Events, metrics, scraping, dashboards, logs, queries |
 | [Development](docs/development.md) | building, the three test layers, CI, project layout, making changes |
+| [Releasing](docs/releasing.md) | versioning, cutting a release, the release workflow, verifying signatures and SBOMs |
 
 ## Development
 
@@ -107,6 +112,8 @@ make manifests generate   # regenerate CRD/RBAC/webhook YAML and deepcopy code a
 make test                 # unit + envtest tests (real kube-apiserver and etcd)
 make lint                 # golangci-lint
 make lint-workflows       # actionlint on the GitHub workflows and the example
+make verify               # fail if generated files or go.mod are out of date
+make vulncheck            # govulncheck
 make test-e2e             # kind cluster with Envoy Gateway, run test/e2e, delete the cluster
 ```
 
@@ -125,8 +132,7 @@ Go 1.26 (the toolchain is pinned in `go.mod`), plus Docker, kubectl and kind for
 - [x] End-to-end test on kind: routing and cleanup
 - [x] Limits: caps on active previews, retention of expired previews
 - [x] Example GitHub Actions workflow: a preview per pull request
-- [ ] Release engineering: multi-arch image, govulncheck, semver releases
-- [ ] Helm chart
+- [x] Release engineering: multi-arch image, govulncheck, semver releases, signed images with SBOM
 
 ## Out of scope
 

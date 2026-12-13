@@ -21,6 +21,7 @@ This is a Kubernetes operator built with Kubebuilder v4.16.0 and controller-runt
 - `make test`: unit tests plus envtest tests (a real kube-apiserver and etcd, Kubernetes 1.37 binaries in `bin/k8s/`). It also runs manifests, generate, fmt and vet first. The e2e tests are excluded.
 - `make lint` / `make lint-fix`: golangci-lint, built with the plugins listed in `.custom-gcl.yml`.
 - `make lint-workflows`: actionlint on `.github/workflows/` and `examples/github-actions/`. It runs shellcheck on `run:` scripts only when `shellcheck` is on the PATH (it is on GitHub runners).
+- `make verify`: fails if `make manifests generate fmt` or `go mod tidy` would change anything (needs a clean tree; runs in CI). `make vulncheck`: govulncheck, also in CI and weekly. A finding is fixed by bumping the module, or the `toolchain` line for the standard library.
 - `make run`: run the manager against the current kubeconfig. `make install` / `make deploy IMG=...`: apply the CRDs, or deploy the full operator.
 - `make test-e2e`: creates the kind cluster `preview-env-operator-test-e2e`, installs cert-manager, the standard Gateway API CRDs and Envoy Gateway (without its bundled experimental CRDs), runs `test/e2e` (build tag `e2e`), then deletes the cluster. The cluster is left behind when the suite fails. On Linux, running it next to another kind cluster can exhaust `fs.inotify.max_user_instances` and break the cluster (kube-proxy: "too many open files").
 
@@ -32,7 +33,11 @@ go test ./internal/controller/ -v -ginkgo.focus "PreviewEnv Controller"
 
 ## Documentation
 
-`README.md` stays short: overview, example, quick start, links. The detailed, behavior-level documentation lives in `docs/` (api, architecture, lifecycle, routing, security, configuration, observability, development). When behavior, flags, status reasons, Events or metrics change, update the matching document in the same change. Docs describe the current state only.
+`README.md` stays short: overview, example, quick start, links. The detailed, behavior-level documentation lives in `docs/` (api, architecture, lifecycle, routing, security, configuration, observability, development, releasing). When behavior, flags, status reasons, Events or metrics change, update the matching document in the same change. Docs describe the current state only.
+
+## Releases
+
+A pushed tag `vX.Y.Z` on `main` runs `.github/workflows/release.yml`: lint, tests and e2e again, a multi-arch image (amd64, arm64; the Dockerfile cross-compiles) pushed to GHCR with SBOM, provenance and a cosign signature, and a GitHub Release with `install.yaml` pinned by digest and notes from `hack/release-notes.sh`. Running it by hand is a dry run. Only exact version tags are published; `install.yaml` is not committed.
 
 ## API versions and conversion
 
