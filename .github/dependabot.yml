@@ -1,0 +1,37 @@
+# Weekly dependency updates. CI (lint with govulncheck, tests, e2e) runs on every Dependabot PR.
+# The Dockerfile's base images aren't listed: golang:1.26 comes from a build ARG, which
+# Dependabot can't update, and both it and distroless/static:nonroot are floating tags.
+version: 2
+updates:
+  # Keeps the commit-SHA pins of the actions current, including the version comments.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # Kubernetes libraries and controller-runtime move together.
+      kubernetes:
+        patterns:
+          - "k8s.io/*"
+          - "sigs.k8s.io/controller-runtime"
+      go-dependencies:
+        patterns: ["*"]
+        exclude-patterns:
+          - "k8s.io/*"
+          - "sigs.k8s.io/controller-runtime"
+    ignore:
+      # Gateway API v1.7 requires Go 1.27; stay on v1.6.x until the project moves to it.
+      - dependency-name: sigs.k8s.io/gateway-api
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+    commit-message:
+      prefix: build(deps)
