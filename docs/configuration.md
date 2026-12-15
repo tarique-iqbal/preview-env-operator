@@ -15,7 +15,32 @@ preview author can't override any of it.
 
 ## Setting flags
 
-Add flags to the manager container's `args` in `config/manager/manager.yaml` (or a Kustomize patch), then deploy:
+**Installed from a release:** keep the flags in a Kustomize overlay on top of the release's `install.yaml`, so they
+survive upgrades. `kubectl edit` works too, but applying a newer `install.yaml` resets the Deployment's arguments.
+
+```yaml
+# kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - https://github.com/tarique-iqbal/preview-env-operator/releases/download/v0.1.0/install.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: preview-env-operator-controller-manager
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --default-gateway=gateway-system/preview
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --allowed-host-suffixes=preview.example.com
+```
+
+Apply it with `kubectl apply -k .`. To upgrade, change the version in the URL and apply again.
+
+**Deployed from source:** add flags to the manager container's `args` in `config/manager/manager.yaml` (or a
+Kustomize patch), then deploy:
 
 ```yaml
 containers:

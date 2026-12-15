@@ -72,14 +72,34 @@ Install the latest release:
 kubectl apply -f https://github.com/tarique-iqbal/preview-env-operator/releases/latest/download/install.yaml
 ```
 
-Add the operator's flags, at least `--default-gateway=<namespace>/<name>`, to the manager Deployment
-(`kubectl edit deployment -n preview-env-operator-system preview-env-operator-controller-manager`; see
-[Configuration](docs/configuration.md)). Then create a preview:
+Add the operator's flags, at least `--default-gateway=<namespace>/<name>`, to the manager Deployment:
+`kubectl edit deployment -n preview-env-operator-system preview-env-operator-controller-manager`. Applying a newer
+`install.yaml` resets them; [Configuration](docs/configuration.md#setting-flags) shows a Kustomize overlay that keeps
+them across upgrades.
+
+Then create a preview. Replace the host with one under your preview domain:
 
 ```sh
-kubectl apply -f https://raw.githubusercontent.com/tarique-iqbal/preview-env-operator/main/config/samples/apps_v1beta1_previewenv.yaml
-kubectl get pe -w
+kubectl create namespace demo
+kubectl apply -f - <<EOF
+apiVersion: apps.portfolio.dev/v1beta1
+kind: PreviewEnv
+metadata:
+  name: hello
+  namespace: demo
+spec:
+  source:
+    prNumber: 1
+  image: nginxinc/nginx-unprivileged:stable-alpine
+  port: 8080
+  routing:
+    host: hello.preview.example.com
+EOF
+kubectl get pe -n demo -w
 ```
+
+The webhook warns that `stable-alpine` is a mutable tag; that's fine for a demo. When the phase is `Ready`, the
+preview answers at its URL. `kubectl delete pe hello -n demo` removes it with everything it created.
 
 To deploy from source instead: `make docker-build docker-push IMG=<registry>/preview-env-operator:<tag>`, then
 `make deploy IMG=…` (remove with `make undeploy`). Releases and how to verify them are described in
