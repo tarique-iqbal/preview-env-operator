@@ -56,11 +56,11 @@ kubectl apply -f https://github.com/tarique-iqbal/preview-env-operator/releases/
    git push origin v0.1.0
    ```
 
-4. Watch the **Release** workflow in the Actions tab. It takes about 25 minutes, most of it the end-to-end test.
+4. Watch the **Release** workflow in the Actions tab. It takes about 15 minutes, most of it the end-to-end test.
 5. Check the release page: notes, `install.yaml`, and the image in the repository's Packages.
 
-The first push of the image creates the GHCR package as private. Make it public once in the package settings
-(Package settings → Change visibility), so clusters can pull it without credentials.
+The GHCR package is public, so clusters pull the image without credentials. If a pull ever asks for credentials,
+check the visibility under the package's settings (Package settings → Change visibility).
 
 ## The release workflow
 

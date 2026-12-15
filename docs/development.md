@@ -138,7 +138,8 @@ test ─┘
 | `test-e2e.yml` | `make test-e2e` on a kind cluster (kind pinned) |
 
 The end-to-end job runs only when lint and tests pass. A newer push to the same ref cancels the running pipeline.
-Each workflow can also be started by hand from the Actions tab. Actions are pinned to commit SHAs.
+Each workflow can also be started by hand from the Actions tab. Jobs run on `ubuntu-24.04`, and actions are pinned to
+commit SHAs. On a pull request the checks appear as `Lint / static`, `Tests / envtest` and `E2E Tests / kind`.
 
 Besides CI:
 
