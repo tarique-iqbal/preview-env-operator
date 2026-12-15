@@ -150,7 +150,7 @@ curl -sL https://github.com/tarique-iqbal/preview-env-operator/releases/download
   weekly on a schedule (`.github/workflows/govulncheck.yml`), because new vulnerabilities are published without
   any code change. It reports only vulnerabilities in code the operator actually calls. Fix a finding by bumping the
   module, or the `toolchain` line in `go.mod` for the standard library.
-- **Dependabot** (`.github/dependabot.yml`) opens weekly pull requests for the GitHub Actions (keeping the commit-SHA
+- **Dependabot** (`.github/dependabot.yml`) opens monthly pull requests for the GitHub Actions (keeping the commit-SHA
   pins current) and for Go modules, with the Kubernetes libraries and controller-runtime grouped together.
   `sigs.k8s.io/gateway-api` is held at v1.6.x, because v1.7 requires Go 1.27.
 - **The Dockerfile's base images** (`golang:1.26`, `distroless/static:nonroot`) are floating tags, so each build

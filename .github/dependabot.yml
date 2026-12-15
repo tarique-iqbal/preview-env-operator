@@ -1,4 +1,4 @@
-# Weekly dependency updates. CI (lint with govulncheck, tests, e2e) runs on every Dependabot PR.
+# Monthly dependency updates. CI (lint with govulncheck, tests, e2e) runs on every Dependabot PR.
 # The Dockerfile's base images aren't listed: golang:1.26 comes from a build ARG, which
 # Dependabot can't update, and both it and distroless/static:nonroot are floating tags.
 version: 2
@@ -7,7 +7,7 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       actions:
         patterns: ["*"]
@@ -17,7 +17,7 @@ updates:
   - package-ecosystem: gomod
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       # Kubernetes libraries and controller-runtime move together.
       kubernetes:

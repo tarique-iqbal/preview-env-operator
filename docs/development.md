@@ -147,7 +147,7 @@ Besides CI:
 | `govulncheck.yml` | `make vulncheck` weekly, because new vulnerabilities appear without code changes |
 | `release.yml` | on a `v*` tag: the CI workflows again, then the multi-arch image and the GitHub Release ([Releasing](releasing.md)) |
 
-Dependabot opens weekly pull requests for the actions and the Go modules.
+Dependabot opens monthly pull requests for the actions and the Go modules.
 
 `make verify` fails when someone changed a `+kubebuilder` marker or an import without regenerating: run
 `make manifests generate fmt && go mod tidy` and commit the result. It needs a clean working tree, as in CI.
