@@ -11,7 +11,7 @@ jobs:
   lint:
     permissions:
       contents: read
-    name: Run on Ubuntu
+    name: static
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
